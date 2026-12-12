@@ -11,7 +11,7 @@ import { listenAuthority, type AuthorityRequest } from "./authority-protocol.js"
 import { AuthorityStore, authorityPaths } from "./authority-store.js";
 import { ExecutionFailure, isDismissibleFailure, type ExecutionResult } from "./outcome.js";
 import { healthPath, writePrivateJson } from "./watchdog-health.js";
-import { AuthorityError, requireText, type AuthorityJob, type AuthorityRun, type RunFence } from "./authority-types.js";
+import { AuthorityError, isAuthorityTimestamp, requireText, type AuthorityJob, type AuthorityRun, type RunFence } from "./authority-types.js";
 import { CreateRateLimiter, decideDue, idempotencyKeyFor, LIMITS, nextAfter } from "./policy.js";
 import { ScheduleRunner, TICK_MS } from "./runner.js";
 import { routingError } from "./routing.js";
@@ -324,13 +324,13 @@ export class Dispatcher {
         boot.split(":")[0] !== run.bootIdentity.split(":")[0]) return false;
     const at = this.now();
     const after = this.cadenceFloor(job, new Date(Math.max(at.getTime(), Date.parse(run.startedAt ?? run.claimedAt))), history);
-    const next = nextAfter(job.schedule, after);
+    const next = nextAfter(job.schedule, after).toJSON();
     // Keep the normal unknown-execution fence if this job cannot advance safely.
-    if (!Number.isFinite(next.getTime())) return false;
+    if (!isAuthorityTimestamp(next)) return false;
     const directory = join(this.resultsDir, run.runId);
     const workerError = workerRecordedError(directory, run.runId, job.id);
     const result = readPromptReceipt(directory, run.runId, job.id);
-    this.store.acknowledge(fenceFor(run), "failed", next.toISOString(), at.toISOString(),
+    this.store.acknowledge(fenceFor(run), "failed", next, at.toISOString(),
       workerError ? "Worker recorded an execution error before reboot" : "Host reboot interrupted execution; advance cadence without replaying this slot",
       undefined, { ...result, recoveredAfterReboot: workerError ? "worker_error" : "interrupted" });
     return true;

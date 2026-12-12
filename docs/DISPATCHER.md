@@ -78,9 +78,12 @@ The dispatcher records the host/boot identity at the beginning of opted-in runs.
 Use this only with host-local authority state and a unique, stable Linux machine
 ID. Reconcile any copied or moved authority before enabling the opt-in. Only a
 different boot on the same machine releases a started run automatically;
-service-only restarts, missing identity, jobs not opted in, and runs whose next
-cadence date cannot be represented still require [explicit reconciliation](OUTCOMES.md).
-Pre-upgrade runs have no recorded boot identity and must be reconciled once by an operator. Do not start a legacy timer
+service-only restarts, missing identity, and jobs not opted in still require
+[explicit reconciliation](OUTCOMES.md). If the next cadence timestamp is not
+supported by the authority, the run stays unknown and other jobs can proceed.
+Explicit reconciliation still requires a supported next cadence timestamp.
+Pre-upgrade runs have no recorded boot identity and must be reconciled once by
+an operator. Do not start a legacy timer
 or edit authority state by hand. Inspect [outcome handling](OUTCOMES.md) before
 downgrading: older builds may reject authority snapshots containing these fields.
 

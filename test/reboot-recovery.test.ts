@@ -180,15 +180,18 @@ it.each([
   }
 });
 
-it("starts other jobs when a rebooted run would overflow the next interval date", async () => {
+it.each([
+  { name: "invalid Date", everyMs: 8_640_000_000_000_000 },
+  { name: "expanded ISO year", everyMs: 251_605_872_000_000 },
+])("starts other jobs when reboot cadence yields an unsupported timestamp: $name", async ({ everyMs }) => {
   const home = mkdtempSync(join(tmpdir(), "pi-reboot-overflow-"));
   const execute = vi.fn(async (_delivery: Delivery) => ({}));
-  const dispatcher = new Dispatcher({ home, now: () => new Date(at), bootIdentity: () => boot(2),
+  const dispatcher = new Dispatcher({ home, now: () => new Date("2026-12-06T17:44:24.000Z"), bootIdentity: () => boot(2),
     resumeAfterRebootJobIds: ["overflow"], execute });
   try {
     for (const id of ["overflow", "healthy"]) {
       dispatcher.store.addJob({ id, name: id, prompt: "synthetic", target: "background", executionCwd: home,
-        action: "prompt", schedule: { type: "interval", everyMs: id === "overflow" ? 8_640_000_000_000_000 : 3600_000, every: "fixture" },
+        action: "prompt", schedule: { type: "interval", everyMs: id === "overflow" ? everyMs : 3600_000, every: "fixture" },
         scope: "global", enabled: true, missedWindow: "catch_up_one", tier: "mutate", createdAt: at, updatedAt: at,
         nextRunAt: at, lastRunAt: null, runCount: 0, lastStatus: null });
     }
