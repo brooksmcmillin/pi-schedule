@@ -20,7 +20,7 @@ export interface AuthorityJob extends ScheduledJob {
   cancelled?: boolean;
   manualRequested?: boolean;
   recoveredFailuresDismissedThrough?: number;
-  lastSkippedSlotId?: string;
+  skippedSlotsThrough?: string;
 }
 
 export interface RunFence {
@@ -74,7 +74,7 @@ export const authorityJobSchema = Type.Object({
   target: Type.Union([Type.Literal("session"), Type.Literal("background")]),
   ownerSessionId: Type.Optional(text), executionCwd: text,
   cancelled: Type.Optional(Type.Boolean()), manualRequested: Type.Optional(Type.Boolean()),
-  recoveredFailuresDismissedThrough: Type.Optional(positive), lastSkippedSlotId: Type.Optional(text),
+  recoveredFailuresDismissedThrough: Type.Optional(positive), skippedSlotsThrough: Type.Optional(iso),
   action: Type.Union([Type.Literal("prompt"), Type.Literal("shell"), Type.Literal("notify"), Type.Literal("message")]),
   command: optionalText,
   wakeOn: Type.Optional(Type.Union([Type.Literal("always"), Type.Literal("failure"), Type.Literal("success"), Type.Literal("never")])),
@@ -141,7 +141,9 @@ export function validateJob(value: unknown): asserts value is AuthorityJob {
       (job.target === "session" ? !job.ownerSessionId?.trim() : job.ownerSessionId !== undefined)) {
     throw new AuthorityError("INVALID_JOB", "Use an absolute workspace/project path and an owner only for session targets");
   }
-  for (const at of [job.createdAt, job.updatedAt, job.nextRunAt, job.lastRunAt]) if (at !== null) requireTimestamp(at);
+  for (const at of [job.createdAt, job.updatedAt, job.nextRunAt, job.lastRunAt, job.skippedSlotsThrough]) {
+    if (at !== null && at !== undefined) requireTimestamp(at);
+  }
   if (job.action === "shell" && (!job.command?.trim() || job.tier !== "mutate")) throw new AuthorityError("INVALID_JOB", "Shell jobs require a command and mutate tier");
 }
 

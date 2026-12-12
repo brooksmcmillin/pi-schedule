@@ -13,7 +13,8 @@ export interface WatchdogConfig { maintenanceUntil?: string; maintenanceJobIds?:
 type SettledRun = Pick<AuthorityRun, "generation" | "slotId">;
 export interface Observation {
   key: string; status: string; incident: boolean; jobId?: string; slotId?: string; successfulRunId?: string;
-  runGeneration?: number; skippedSlotId?: string;
+  runGeneration?: number;
+  skip?: { through: string; nextRunAt: string; startedSlots: string[] };
   dismissedFailures?: SettledRun[]; closedInterruptions?: SettledRun[];
   soleFailure?: { generation: number; endedAt: string };
 }
@@ -73,8 +74,10 @@ export function inspectWatchdog(snapshot: AuthorityState, health: DispatcherHeal
     const key = `${snapshot.storeId}:job:${job.id}`;
     let successfulRunId: string | undefined;
     const runs = snapshot.runs.filter((run) => run.jobId === job.id);
-    const skippedSlotId = job.lastSkippedSlotId !== idempotencyKeyFor(job) &&
-      !runs.some((run) => run.slotId === job.lastSkippedSlotId && run.startedAt) ? job.lastSkippedSlotId : undefined;
+    const through = job.skippedSlotsThrough;
+    const skip = through ? { through, nextRunAt: job.nextRunAt,
+      startedSlots: runs.filter((run) => run.startedAt && run.slotId.startsWith(`${job.id}:`) &&
+        slotTime(job, run) <= Date.parse(through)).map((run) => run.slotId) } : undefined;
     const dismissedFailures = runs
       .filter((run) => run.generation <= (job.recoveredFailuresDismissedThrough ?? 0) && isDismissibleFailure(run))
       .map(({ generation, slotId }) => ({ generation, slotId }));
@@ -90,7 +93,7 @@ export function inspectWatchdog(snapshot: AuthorityState, health: DispatcherHeal
       key, jobId: job.id, status, incident, slotId: run?.slotId ?? (incident ? idempotencyKeyFor(job) : undefined), successfulRunId,
       dismissedFailures: dismissedFailures.length ? dismissedFailures : undefined,
       closedInterruptions: closedInterruptions.length ? closedInterruptions : undefined,
-      skippedSlotId,
+      skip,
       soleFailure: !otherFailure && failure?.endedAt ? { generation: failure.generation, endedAt: failure.endedAt } : undefined,
       runGeneration: incident && run?.state !== "claimed" ? run?.generation : undefined,
     });
@@ -154,7 +157,12 @@ export function reconcileAlerts(previous: WatchdogState, observations: Observati
     const dismissed = observed?.dismissedFailures?.some((run) => hasBinding ? matches(run) :
       !observed.incident && run.generation === legacyFailure?.generation);
     const interruptionClosed = hasBinding && observed?.closedInterruptions?.some(matches);
-    const skipped = generation === undefined && incident.slotId !== undefined && incident.slotId === observed?.skippedSlotId;
+    const skip = observed?.skip;
+    const prefix = `${observed?.jobId}:`;
+    const slotAt = incident.slotId?.startsWith(prefix) ? Date.parse(incident.slotId.slice(prefix.length)) : NaN;
+    // A skip advances past older unstarted slots, but cannot resolve an attempted slot or one currently due.
+    const skipped = generation === undefined && incident.slotId !== undefined && skip &&
+      slotAt <= Date.parse(skip.through) && slotAt < Date.parse(skip.nextRunAt) && !skip.startedSlots.includes(incident.slotId);
     const newSuccess = observed?.successfulRunId && observed.successfulRunId !== incident.successfulRunId;
     if (!dismissed && !interruptionClosed && !skipped && !newSuccess) {
       if (observed?.incident) {

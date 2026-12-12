@@ -357,7 +357,9 @@ export class Dispatcher {
     const forced = Boolean(job.manualRequested);
     if (!forced && decideDue(job, at, this.options.tickMs ?? TICK_MS).action === "skip") {
       this.store.updateJob(job.id, (entry) => {
-        entry.lastSkippedSlotId = idempotencyKeyFor(entry);
+        if (!entry.skippedSlotsThrough || Date.parse(entry.nextRunAt) > Date.parse(entry.skippedSlotsThrough)) {
+          entry.skippedSlotsThrough = entry.nextRunAt;
+        }
         entry.nextRunAt = nextAfter(entry.schedule, at).toISOString();
         entry.lastStatus = "skipped";
         entry.lastError = "missed_window";

@@ -110,8 +110,8 @@ including any `pauseAfterRun` request; normal run caps and disablement still app
 The watchdog does not page for the recovered interruption itself, but still
 reports invalid/failing receipts and a failed or overdue next run. A deliberate
 `missedWindow=skip` advance is not an incident. The watchdog can retire a
-pre-start alert for the last deliberately skipped slot if that slot never
-started. This does not record a successful run. A failed run that pauses itself
+pre-start alert when a deliberate skip advances past that unstarted slot, even
+if it misses several checks. This does not record a successful run. A failed run that pauses itself
 still alerts. An explicit disable dismisses those and recovered failures through
 the current run generation, even if the job is re-enabled between watchdog
 checks. A proven reboot that closes a run without an alertable failure also

@@ -204,13 +204,12 @@ describe("durable incident reconciliation", () => {
     expect(state.outbox.map((event) => event.kind)).toEqual(sameSlot ? ["incident", "recovery", "incident"] : ["incident"]);
     expect(state.incidents[key]?.id).toBe(sameSlot ? state.outbox[2]?.id : initial.incidents[key]?.id);
   });
-  it.each([false, true])("only retires a skipped overdue slot if it never started (started: %s)", (started) => {
-    const firstSlot = `job:${at}`;
+  it.each([false, true])("two skipped slots retire the original overdue alert only if it never started (%s)", (started) => {
     let state = reconcileAlerts(emptyWatchdogState(), observe(13), clock(13));
-    const first = started ? [run({ state: "completed" })] : [];
+    const first = started ? [run({ state: "completed", startedAt: clock(14).toISOString() })] : [];
     const unknown = run({ generation: 2, runId: "unknown", slotId: `job:${clock(60).toISOString()}`,
       claimedAt: clock(60).toISOString(), startedAt: clock(60).toISOString(), uncertainty: "executor_or_effect_unknown" });
-    const nextJob = job({ nextRunAt: clock(60).toISOString(), lastSkippedSlotId: firstSlot });
+    const nextJob = job({ nextRunAt: clock(60).toISOString(), skippedSlotsThrough: clock(30).toISOString() });
     state = reconcileAlerts(state, observe(61, nextJob, [...first, unknown]), clock(61));
     const closed = { ...unknown, state: "failed" as const, recoveredAfterReboot: "interrupted" as const, uncertainty: undefined };
     const failed = run({ generation: 3, runId: "failed", slotId: `job:${clock(120).toISOString()}`, state: "failed" });

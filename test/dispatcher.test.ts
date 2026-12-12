@@ -128,13 +128,15 @@ describe("dispatcher", () => {
     expect(execute).toHaveBeenCalledTimes(1);
   });
 
-  it("rejects forged recovered failure dismissal metadata in create_job", async () => {
+  it("rejects forged watchdog closure metadata in create_job", async () => {
     const { dispatcher, client } = fixture();
     await dispatcher.start();
     const { name, prompt, target, executionCwd, action, schedule, scope, missedWindow, tier } = job();
     const definition = { name, prompt, target, executionCwd, action, schedule, scope, missedWindow, tier };
-    const forged = { ...definition, recoveredFailuresDismissedThrough: 10 };
-    await expect(client.request({ op: "create_job", definition: forged })).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+    for (const metadata of [{ recoveredFailuresDismissedThrough: 10 }, { skippedSlotsThrough: new Date().toISOString() }]) {
+      const forged = { ...definition, ...metadata };
+      await expect(client.request({ op: "create_job", definition: forged })).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+    }
     expect(dispatcher.store.snapshot().jobs).toEqual([]);
     await expect(client.request({ op: "create_job", definition })).resolves.toMatchObject({ name, enabled: true });
   });
