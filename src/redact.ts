@@ -9,8 +9,7 @@
  *
  * Deliberately conservative: only well-known token shapes and explicit
  * key/token/secret/password assignments are touched; free text is left alone.
- * The transient copies (follow-up prompt, session message) keep full output —
- * the agent needs it for the task, and it lives only in session context.
+ * Follow-up prompts also use the redacted copy because Pi persists them.
  *
  * NOT covered (documented): secrets embedded in the command string itself —
  * the command must stay verbatim to be re-runnable; do not put secrets in

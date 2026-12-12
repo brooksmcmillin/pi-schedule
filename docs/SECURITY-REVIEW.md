@@ -160,7 +160,7 @@ as mutate in all sessions") in addition to fire time.
 
 ### P3 · Secrets persist in plaintext store and append-only ledger
 
-> **Mitigated (#15):** conservative redaction (Bearer/Basic/Digest, qualified env-style credential keys, well-known token shapes) on the persisted `lastShell` and transcript details — transient prompts keep full output; `runs.jsonl` rotates at 5 MB (UTF-8-byte-exact, locked). Follow-up review findings (Basic scheme, AWS_SECRET_ACCESS_KEY-style keys, rotation race/size) all fixed.
+> **Mitigated (#15):** conservative redaction (Bearer/Basic/Digest, qualified env-style credential keys, well-known token shapes) on the persisted `lastShell` and transcript details — follow-up prompts also use redacted output; `runs.jsonl` rotates at 5 MB (UTF-8-byte-exact, locked). Follow-up review findings (Basic scheme, AWS_SECRET_ACCESS_KEY-style keys, rotation race/size) all fixed.
 
 **Where:** `src/store.ts` `markAttempt()` (persists `lastShell` incl. truncated
 stdout/stderr into `schedules.json`), `src/ledger.ts` (append-only

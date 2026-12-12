@@ -31,6 +31,7 @@ not supplied by this dispatcher transport.
 - Create sends definition fields only. Dispatcher time sets initial timing and
   IDs; create/edit/cancel/manual-run requests are centrally arbitrated. Scope
   limits and the create rate limit are enforced in the dispatcher.
+- An unclaimed automatic project slot waiting for consent reports `waiting_for_project_trust`, not an owner or timing incident. Active and failed executions are still monitored.
 - Global/project scope controls listing/edit visibility. Delivery additionally
   requires the explicit target, absolute execution workspace and, for session
   work, exact session ID plus current registration generation.
@@ -41,10 +42,10 @@ not supplied by this dispatcher transport.
   Application and notification receipts remain separate from both. Becoming busy before any effect safely
   defers the offer. Busy/closed owners are never substituted or sent follow-ups.
 - Reconnection revokes unstarted offers. Restart may reconcile claimed/pre-effect
-  offers, but **started** runs remain active/ambiguous: inspect history, child
-  processes/results and external effects before explicit recovery. Age is not
-  permission to replay a mutation. There is deliberately no automatic replay API;
-  [explicit reconciliation](OUTCOMES.md) closes an unknown attempt without replaying it.
+  offers. **Started** runs remain active/ambiguous by default: inspect history,
+  executor/results and external effects before explicit recovery. Elapsed time
+  is not proof that an executor stopped. The Linux opt-in below advances cadence
+  after a host reboot; it never replays the interrupted slot.
 - `run_now` returns pending/superseded, not invented completion. It preserves
   manual override of disabled/nonterminal jobs and missed-window skip; automatic
   scans still ignore disabled jobs. Re-enabling clears a once/maxRuns terminal
@@ -54,6 +55,41 @@ not supplied by this dispatcher transport.
   A transport error can mean an unknown mutation result: inspect list/history
   before retrying. Execution acknowledgment is not application outcome certification.
 
+## Opt in to cadence recovery after a Linux reboot
+
+Use this only for recurring background jobs that start from fresh state and can
+safely run again even if the previous external outcome is unknown. Evaluate
+application side effects (including duplicate notifications) before opting in.
+Add the exact job IDs, comma-separated, in a systemd user service drop-in:
+
+```ini
+[Service]
+Environment=PI_SCHEDULE_RESUME_AFTER_REBOOT=<job-id>
+```
+
+Before opting in, check the dispatcher unit with `systemctl --user cat
+pi-schedule-dispatcher.service` and, if installed, check the watchdog unit too.
+Update old checkout paths rather than just restarting units. Upgrade and reload
+all Pi clients using this authority while idle: even clients that do not use the
+opted-in job read the full snapshot. Install the drop-in with `systemctl --user
+edit pi-schedule-dispatcher.service`, then restart the service in an idle window.
+Verify `schedule list` and `schedule history`. If the watchdog is installed,
+verify its next result too (an incident is not an unreadable authority snapshot).
+The dispatcher records the host/boot identity at the beginning of opted-in runs.
+Use this only with host-local authority state and a unique, stable Linux machine
+ID. Reconcile any copied or moved authority before enabling the opt-in. Only a
+different boot on the same machine releases a started run automatically;
+service-only restarts, missing identity, and jobs not opted in still require
+[explicit reconciliation](OUTCOMES.md). If the next cadence timestamp is not
+supported by the authority, the run stays unknown and other jobs can proceed.
+Explicit reconciliation still requires a supported next cadence timestamp.
+Pre-upgrade runs have no recorded boot identity and must be reconciled once by
+an operator. Do not start a legacy timer
+or edit authority state by hand. Inspect [outcome handling](OUTCOMES.md) before
+downgrading: older builds may reject authority snapshots containing these fields.
+A missed-window skip or dismissal of a self-paused failure can also write new
+snapshot fields without reboot opt-in; coordinate reader upgrades before use.
+
 ## Lifecycle/consumer map and verification
 
 | Transition | Producer → consumer / authority | Focused check |
@@ -61,7 +97,7 @@ not supplied by this dispatcher transport.
 | Startup | `Dispatcher.start` → singleton lock/socket → background scan | Concurrent-start and restart tests |
 | Wait | `SchedulerClient.listForCwd` / `OwnerReceiver.poll` → pending due definitions; no substitute owner | Busy/closed and offline tests |
 | Dispatch | `Dispatcher.prepare` → persisted fence → background executor or exact receiver begin/finish | Six-process duplicate-slot benchmark and composed action tests |
-| Restart | Authority runs → new dispatcher; claimed pre-effect recoverable, started ambiguous blocked | Restart/pre-effect/ambiguous-mutation tests |
+| Restart | Authority runs → new dispatcher; claimed pre-effect recoverable, started ambiguous blocked unless opted-in Linux reboot is proven | Interrupted-run and reboot-recovery tests |
 | Replay | Same captured slot → transactional claim; generation on every start/ack | Concurrent manual/timer and stale-connection tests |
 
 `authority-protocol.ts` owns runtime TypeBox request schemas; `AuthorityRequest`

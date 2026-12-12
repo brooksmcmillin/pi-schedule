@@ -38,7 +38,7 @@ afterEach(() => {
 interface HarnessOpts {
   idle?: boolean;
   sendThrows?: boolean;
-  /** First N sendUserMessage calls throw pi's compaction-busy error. */
+  /** First N custom delivery calls throw pi's compaction-busy error. */
   sendCompactionBusyTimes?: number;
   hasInitialPrompt?: boolean;
   hasUI?: boolean;
@@ -80,30 +80,15 @@ function makeHarness(opts: HarnessOpts = {}) {
     on(event: string, handler: (e: unknown, ctx: unknown) => unknown): void {
       (handlers[event] ??= []).push(handler);
     },
-    sendUserMessage(
-      content: string,
-      o?: { deliverAs?: "steer" | "followUp" },
-    ): void {
+    sendMessage: opts.noSendMessage ? undefined : (message: { customType: string; content: string; details?: {runId: string} }, o?: { triggerTurn?: boolean; deliverAs?: string }) => {
+      if (!o?.triggerTurn) { customMessages.push({ content: message.content, triggerTurn: o?.triggerTurn }); return; }
       if (opts.sendThrows) throw new Error("boom");
       if (compactionBusy || compactionBusyLeft > 0) {
         compactionBusyLeft = Math.max(0, compactionBusyLeft - 1);
-        throw new Error(
-          "Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
-        );
+        throw new Error("Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.");
       }
-      sent.push({ content, deliverAs: o?.deliverAs });
+      sent.push({ ...message, deliverAs: o.deliverAs });
     },
-    sendMessage: opts.noSendMessage
-      ? undefined
-      : (
-          message: { content: string },
-          o?: { triggerTurn?: boolean },
-        ): void => {
-          customMessages.push({
-            content: message.content,
-            triggerTurn: o?.triggerTurn,
-          });
-        },
     async exec(
       command: string,
       args: string[],
@@ -254,7 +239,7 @@ describe("ScheduleRunner — delivery", () => {
 
     // Simulate the fired turn starting: fence arms, tool calls are enforced.
     await h.emit("message_start", {
-      message: { role: "user", content: h.sent[0]?.content },
+      message: { role: "custom", ...h.sent[0] },
     });
     expect(h.privilege.fenceActive()).toBe(true);
 
@@ -709,7 +694,7 @@ describe("ScheduleRunner — action kinds", () => {
     expect(after.lastShell?.stdout).toContain("green");
   });
 
-  it("shell: persisted lastShell is redacted; the follow-up prompt keeps full output", async () => {
+  it("shell: persisted lastShell is redacted; the follow-up prompt is redacted", async () => {
     const token = `ghp_${"a".repeat(36)}`;
     const h = makeHarness({
       execResult: { stdout: `CI ok\ntoken: ${token}\n`, code: 0 },
@@ -726,8 +711,8 @@ describe("ScheduleRunner — action kinds", () => {
     h.forceDue(job.id);
     await h.runner.fireDue(h.ctx, { source: "session_start" });
 
-    // follow-up prompt (transient) keeps the full output for the task
-    expect(h.sent[0]?.content).toContain(token);
+    expect(h.sent[0]?.content).not.toContain(token);
+    expect(h.sent[0]?.content).toContain("[REDACTED]");
     // persisted store row is redacted
     const after = h.store.get(job.id, h.project)!;
     expect(after.lastShell?.stdout).toContain("[REDACTED]");
@@ -1028,7 +1013,7 @@ describe("ScheduleRunner — review P2 follow-ups", () => {
 
     // The fired turn starts (message_start of the injected prompt).
     await h.emit("message_start", {
-      message: { role: "user", content: h.sent[0]?.content },
+      message: { role: "custom", ...h.sent[0] },
     });
     expect(h.privilege.fenceActive()).toBe(true);
 
@@ -1066,7 +1051,7 @@ describe("ScheduleRunner — review P2 follow-ups", () => {
 
     // Turn starts and settles.
     await h.emit("message_start", {
-      message: { role: "user", content: h.sent[0]?.content },
+      message: { role: "custom", ...h.sent[0] },
     });
     await h.emit("agent_settled", { type: "agent_settled" });
 
@@ -1156,11 +1141,8 @@ describe("ScheduleRunner — compaction busy-wait", () => {
     h.runner.attach();
 
     let attempts = 0;
-    const origSend = h.pi.sendUserMessage.bind(h.pi);
-    (h.pi as { sendUserMessage: unknown }).sendUserMessage = (
-      content: string,
-      o?: { deliverAs?: "steer" | "followUp" },
-    ) => {
+    const origSend = h.pi.sendMessage.bind(h.pi);
+    h.pi.sendMessage = (content, o) => {
       attempts += 1;
       if (attempts >= 3) {
         // Flag still set (end event never fired), but compaction finished:
@@ -1184,7 +1166,7 @@ describe("ScheduleRunner — compaction busy-wait", () => {
     expect(after.lastStatus).toBe("ok");
   });
 
-  it("recovers when sendUserMessage throws the compaction error (missed-event race)", async () => {
+  it("recovers when custom delivery throws the compaction error (missed-event race)", async () => {
     const h = makeHarness({ sendCompactionBusyTimes: 2 });
     const job = h.createGlobal();
     h.forceDue(job.id);

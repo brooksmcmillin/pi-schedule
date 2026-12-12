@@ -34,7 +34,7 @@ import {
   decideDue,
   idempotencyKeyFor,
 } from "./policy.js";
-import { PrivilegeGuard, type SettledFire } from "./privilege.js";
+import { PrivilegeGuard, SCHEDULE_DELIVERY_MESSAGE, type SettledFire } from "./privilege.js";
 import {
   buildFirePrompt,
   buildShellFollowUpPrompt,
@@ -443,21 +443,6 @@ export class ScheduleRunner {
     this.ledger.append(buildRun(args));
   }
 
-  /** One submission attempt — the original synchronous send. */
-  private sendNow(
-    body: string,
-    ctx: ExtensionContext,
-    deliverAs?: "followUp" | "steer",
-  ): void {
-    if (deliverAs || !ctx.isIdle()) {
-      this.opts.pi.sendUserMessage(body, {
-        deliverAs: deliverAs ?? "followUp",
-      });
-    } else {
-      this.opts.pi.sendUserMessage(body);
-    }
-  }
-
   /** Bounded sleep used by the compaction wait loop. */
   private sleep(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms));
@@ -495,7 +480,9 @@ export class ScheduleRunner {
       try {
         assertCurrent();
         this.privilege.register(opts.runId, job.tier ?? DEFAULT_TIER, opts.completion);
-        this.sendNow(body, ctx, opts.deliverAs);
+        this.opts.pi.sendMessage({
+          customType: SCHEDULE_DELIVERY_MESSAGE, content: body, display: true, details: { runId: opts.runId },
+        }, { triggerTurn: true, deliverAs: opts.deliverAs ?? (ctx.isIdle() ? undefined : "followUp") });
         this.compacting = false; // flag can go stale (cancelled compaction)
         return;
       } catch (err) {
@@ -651,7 +638,7 @@ export class ScheduleRunner {
           runId: opts.runId,
           source: opts.source,
           forced: opts.forced,
-          result: lastShell, // transient copy keeps full output for the task
+          result: persistedShell,
           instruction,
         });
         if (this.opts.background) {

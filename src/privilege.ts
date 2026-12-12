@@ -4,9 +4,7 @@
  * Uses pi's tool_call hook to block mutating tools while a read_only/suggest
  * scheduled delivery is the active agent turn.
  *
- * Fence window (v0.5): the fence activates when the fire prompt itself
- * becomes the active user message (`message_start` of the
- * `[scheduled-task]\nrunId: …` header) and deactivates when the agent run
+ * The fence activates on `message_start` for a registered custom delivery and deactivates when the agent run
  * settles (`agent_settled`) or a non-scheduled user message takes over the
  * loop. It does NOT activate at delivery time: registering at send time
  * fenced the tail of the calling interactive turn (a mid-turn `run_now`
@@ -45,7 +43,6 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { firePromptRunId } from "./prompt.js";
 import type { FireCompletionMeta, PrivilegeTier } from "./types.js";
 
 const MUTATE_TOOLS = new Set(["edit", "write", "bash"]);
@@ -134,36 +131,17 @@ export const MAX_PENDING = 32;
 /** Pending registrations older than this are pruned (fire never started: cleared queue, dead session). */
 export const PENDING_TTL_MS = 10 * 60_000;
 
-/** Extract the prompt text from a user message content (string or content parts). */
-function userMessageText(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  const parts: string[] = [];
-  for (const p of content) {
-    if (
-      p &&
-      typeof p === "object" &&
-      (p as { type?: string }).type === "text" &&
-      typeof (p as { text?: unknown }).text === "string"
-    ) {
-      parts.push((p as { text: string }).text);
-    }
-  }
-  return parts.join("\n");
-}
+/** SDK custom-message type reserved for scheduler deliveries. Human input is never a delivery. */
+export const SCHEDULE_DELIVERY_MESSAGE = "pi-schedule-delivery";
 
 export class PrivilegeGuard {
   /** Delivered, awaiting their prompt's `message_start`. Keyed by runId. */
   private pending = new Map<string, PendingFire>();
   /** Fires whose prompt started a turn this agent run. Keyed by runId. */
   private active = new Map<string, PendingFire>();
-  /**
-   * True after a non-scheduled user message started a turn: interactive
-   * input drives the loop now, so the fence stands down even though the
-   * fired run has not settled yet (completion accounting still waits for
-   * `agent_settled`). A later fire `message_start` re-arms the fence.
-   */
-  private suppressed = false;
+  /** The active delivery, distinct from earlier fires still awaiting settlement. */
+  private current: string | null = null;
+  private unregisteredDelivery = false;
   /** Optional completion-accounting hook (runner appends the ledger row). */
   onFireSettled?: (fire: SettledFire) => void;
   private readonly now: () => number;
@@ -174,6 +152,7 @@ export class PrivilegeGuard {
 
   attach(pi: ExtensionAPI, workerTier?: PrivilegeTier): void {
     pi.on("tool_call", async (event) => {
+      if (this.unregisteredDelivery) return { block: true, terminate: true, reason: "Scheduled delivery has no matching registration" };
       const tier = workerTier ?? this.fenceTier();
       if (!tier || tier === "mutate") return;
 
@@ -210,7 +189,7 @@ export class PrivilegeGuard {
         if (
           name !== "schedule_outcome" &&
           name !== "schedule" &&
-          !READ_ONLY_ALLOW_TOOLS.has(lower)
+          !READ_ONLY_ALLOW_TOOLS.has(name)
         ) {
           return {
             block: true,
@@ -251,28 +230,22 @@ export class PrivilegeGuard {
       return;
     });
 
-    // Fence activation: the fire prompt itself becomes the active user
-    // message. Real user prompts have role "user"; pi-schedule's own custom
-    // messages (notify/shell transcripts) carry role "custom" and are ignored,
-    // so they neither arm nor suppress the fence.
-    pi.on("message_start", async (event) => {
-      const message = (
-        event as { message?: { role?: unknown; content?: unknown } }
-      ).message;
-      if (!message || message.role !== "user") return;
-
-      const runId = firePromptRunId(userMessageText(message.content));
-      const fire = runId ? this.pending.get(runId) : undefined;
-      if (fire && runId) {
-        this.pending.delete(runId);
-        this.active.set(runId, fire);
-        this.suppressed = false; // our fire drives the loop again
+    pi.on("message_start", ({ message }) => {
+      if (message.role === "user") {
+        this.current = null;
+        this.unregisteredDelivery = false;
         return;
       }
-      // Any other user message takes over the loop → stand the fence down.
-      // (Also covers a [scheduled-task]-shaped message we did not deliver:
-      // transcript replay or hand-typed — it gets interactive privileges.)
-      this.suppressed = true;
+      if (message.role !== "custom" || message.customType !== SCHEDULE_DELIVERY_MESSAGE) return;
+      const runId = (message.details as { runId?: unknown } | undefined)?.runId;
+      const fire = typeof runId === "string" ? this.pending.get(runId) : undefined;
+      this.unregisteredDelivery = !fire;
+      this.current = null;
+      if (typeof runId === "string" && fire) {
+        this.pending.delete(runId);
+        this.active.set(runId, fire);
+        this.current = runId;
+      }
     });
 
     pi.on("agent_settled", async () => {
@@ -289,13 +262,14 @@ export class PrivilegeGuard {
         }
       }
       this.active.clear();
-      this.suppressed = false;
+      this.current = null;
+      this.unregisteredDelivery = false;
       this.prunePending();
     });
   }
 
   /**
-   * Register a delivered fire. The fence arms only when this runId's prompt
+   * Register a delivered fire. The fence arms only when this runId's custom message
    * actually starts a turn (message_start) — never at delivery time, so the
    * calling interactive turn (e.g. the turn that called run_now) is unaffected.
    */
@@ -319,18 +293,16 @@ export class PrivilegeGuard {
     }
   }
 
+  currentRunId(): string | null { return this.current; }
+
   /** Tier of the most recently started fire, or null when the fence is down. */
   fenceTier(): PrivilegeTier | null {
-    if (this.suppressed || this.active.size === 0) return null;
-    let tier: PrivilegeTier | null = null;
-    // Map iterates in start order; the last-started fire drives the current turn.
-    for (const fire of this.active.values()) tier = fire.tier;
-    return tier;
+    return this.current ? this.active.get(this.current)?.tier ?? null : null;
   }
 
   /** True while a scheduled fire is the active turn (privilege fence armed). */
   fenceActive(): boolean {
-    return this.fenceTier() !== null;
+    return this.unregisteredDelivery || this.current !== null;
   }
 
   /** Number of delivered fires whose prompt has not started a turn yet. */
@@ -347,6 +319,7 @@ export class PrivilegeGuard {
   clear(): void {
     this.pending.clear();
     this.active.clear();
-    this.suppressed = false;
+    this.current = null;
+    this.unregisteredDelivery = false;
   }
 }

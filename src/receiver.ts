@@ -29,7 +29,7 @@ export class OwnerReceiver {
     this.privilege.attach(this.pi);
     registerOutcomeTool(this.pi, (receipt, ctx) => {
       const pending = this.pending;
-      if (!this.scheduledTurnActive() || !pending?.agentStarted || ctx.sessionManager.getSessionId() !== pending.owner.sessionId || ctx.cwd !== pending.owner.cwd ||
+      if (!pending?.agentStarted || this.privilege.currentRunId() !== pending.delivery.fence.runId || ctx.sessionManager.getSessionId() !== pending.owner.sessionId || ctx.cwd !== pending.owner.cwd ||
           !boundReceipt(receipt, pending.delivery.fence.runId, pending.delivery.job.id)) {
         throw new Error("Outcome does not belong to the current scheduled run/session");
       }
@@ -37,7 +37,7 @@ export class OwnerReceiver {
     }, true);
     this.pi.on("message_start", (event) => {
       const pending = this.pending;
-      if (event.message.role === "user" && pending && this.privilege.fenceActive()) {
+      if (event.message.role === "custom" && pending && this.privilege.currentRunId() === pending.delivery.fence.runId && !pending.agentStarted) {
         pending.agentStarted = true;
         pending.settled = false;
         pending.failed = false;

@@ -165,10 +165,10 @@ Notes:
 ### Privilege enforcement (strict read_only)
 
 The privilege fence covers exactly the **scheduled turn**: it arms when the
-fired `[scheduled-task]` prompt becomes the active user message and stands
+registered SDK custom delivery becomes the active message and stands
 down when that agent run settles (or a user message takes over). The calling
 interactive turn is never fenced — a mid-turn `run_now` no longer blocks the
-caller's own `bash`/`edit`/`write`.
+caller's own `bash`/`edit`/`write`. Scheduled deliveries use Pi's custom-message transport: user-input transform/handle hooks do not intercept them. Exact-owner admission, turn-start and tool-call hooks still apply; prompt text never grants authority.
 
 While a scheduled `read_only` turn is active, only a **known-read allowlist**
 of tools may run (`read`, `grep`, `web_search`, semantic search, display, and

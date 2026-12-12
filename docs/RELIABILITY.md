@@ -182,8 +182,8 @@ fail closed; the allowlist is the source of truth (`READ_ONLY_ALLOW_TOOLS` in
 cannot tell a read from a write behind the gateway.
 
 The fence covers exactly the **scheduled turn**: it arms when the fired
-`[scheduled-task]` prompt becomes the active user message (`message_start`,
-runId matched against this session's delivery registry — a forged header
+custom message becomes active (`message_start`, SDK delivery metadata
+matched against this session's delivery registry — a text header
 cannot arm it) and stands down when the agent run settles or a non-scheduled
 user message takes over. Agent-turn fires only (prompt jobs, or shell jobs
 that wake); `notify` / `message` / quiet shell runs never arm the fence.

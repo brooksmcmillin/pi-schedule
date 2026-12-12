@@ -15,9 +15,10 @@ const IO_TIMEOUT_MS = 5000;
 const text = Type.String({ minLength: 1 });
 const ownerSchema = Type.Object({ sessionId: text, cwd: text, generation: text }, { additionalProperties: false });
 export const jobDefinitionSchema = Type.Omit(authorityJobSchema, [
-  "id", "enabled", "cancelled", "manualRequested", "terminated", "createdAt", "updatedAt",
+  "id", "enabled", "cancelled", "manualRequested", "recoveredFailuresDismissedThrough", "skippedSlotsThrough",
+  "terminated", "createdAt", "updatedAt",
   "lastRunAt", "nextRunAt", "runCount", "lastStatus", "lastError", "lastIdempotencyKey", "lastShell", "lastSuccessfulCompletionAt",
-]);
+], { additionalProperties: false });
 const requestSchema = Type.Union([
   Type.Object({ op: Type.Literal("trust_project"), cwd: text }, { additionalProperties: false }),
   Type.Object({ op: Type.Literal("pause_admission"), reason: text }, { additionalProperties: false }),

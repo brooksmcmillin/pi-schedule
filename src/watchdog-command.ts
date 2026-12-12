@@ -7,6 +7,8 @@ import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { AuthorityStore, authorityPaths } from "./authority-store.js";
 import { healthPath, writePrivateJson } from "./watchdog-health.js";
+import { TrustStore } from "./trust.js";
+import { defaultPaths } from "./store.js";
 import { inspectWatchdog, readWatchdogState, reconcileAlerts, type AlertEvent, type Observation, type WatchdogConfig } from "./watchdog.js";
 
 export const MAX_DELIVERY_ATTEMPTS = 3;
@@ -65,7 +67,8 @@ export async function runWatchdog(options: { home?: string; now?: () => Date; no
       try {
         let health;
         try { health = readJson(healthPath(authorityPaths(home).directory)) as { checkedAt: string }; } catch { /* Missing/invalid heartbeat is unhealthy. */ }
-        observations = inspectWatchdog(store.snapshot(), health, at, config);
+        const trust = new TrustStore(defaultPaths(home).trustFile);
+        observations = inspectWatchdog(store.snapshot(), health, at, config, (path) => trust.isTrusted(path));
       } finally { store.close(); }
       observations.push({ key: "authority_read", status: "readable", incident: false });
     } catch {
