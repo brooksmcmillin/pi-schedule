@@ -11,7 +11,7 @@ export const WATCHDOG_LIMITS = { healthMs: 2 * MINUTE, startMs: 2 * MINUTE, comp
 export interface WatchdogConfig { maintenanceUntil?: string; maintenanceJobIds?: string[] }
 export interface Observation {
   key: string; status: string; incident: boolean; jobId?: string; slotId?: string; successfulRunId?: string;
-  runGeneration?: number; dismissedFailureGenerations?: ReadonlySet<number>;
+  runGeneration?: number; dismissedFailureGenerations?: number[];
 }
 export interface AlertEvent { id: string; key: string; kind: "incident" | "recovery"; status: string; at: string; attempts: number; delivered?: boolean }
 interface OpenIncident {
@@ -73,7 +73,8 @@ export function inspectWatchdog(snapshot: AuthorityState, health: DispatcherHeal
       .filter((run) => run.generation <= (job.recoveredFailuresDismissedThrough ?? 0) && isDismissibleFailure(run))
       .map((run) => run.generation));
     const add = (status: string, incident = false, run?: AuthorityRun) => observations.push({
-      key, jobId: job.id, status, incident, slotId: run?.slotId, successfulRunId, dismissedFailureGenerations,
+      key, jobId: job.id, status, incident, slotId: run?.slotId, successfulRunId,
+      dismissedFailureGenerations: dismissedFailureGenerations.size ? [...dismissedFailureGenerations] : undefined,
       runGeneration: incident ? run?.generation : undefined,
     });
     if (maintenance || config.maintenanceJobIds?.includes(job.id)) { add("maintenance"); continue; }
@@ -124,7 +125,7 @@ export function reconcileAlerts(previous: WatchdogState, observations: Observati
   for (const [key, incident] of Object.entries(state.incidents)) {
     const observed = current.get(key);
     const generation = incident.runGeneration ?? incident.dismissibleFailureGeneration;
-    const dismissed = generation !== undefined && observed?.dismissedFailureGenerations?.has(generation);
+    const dismissed = generation !== undefined && observed?.dismissedFailureGenerations?.includes(generation);
     const newSuccess = observed?.successfulRunId && observed.successfulRunId !== incident.successfulRunId;
     if (!dismissed && !newSuccess) {
       if (observed?.incident) {

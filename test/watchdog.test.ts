@@ -167,6 +167,7 @@ describe("durable incident reconciliation", () => {
       const next = run({ generation: 3, runId: "next", slotId: `job:${clock(5).toISOString()}`, state: "failed" });
       const reenabled = { ...scheduled, recoveredFailuresDismissedThrough: 2 };
       const observations = observe(6, reenabled, [older, resolved, next]);
+      expect(JSON.parse(JSON.stringify(observations))[1]?.dismissedFailureGenerations).toEqual(dismissed ? [1, 2] : [1]);
       persistAlerts(path, observations, clock(6));
       const state = persistAlerts(path, observations, clock(7));
       expect(state.outbox.map((event) => event.kind)).toEqual(dismissed ? ["incident", "recovery", "incident"] : ["incident"]);
