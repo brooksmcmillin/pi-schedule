@@ -204,6 +204,25 @@ describe("durable incident reconciliation", () => {
     expect(state.outbox.map((event) => event.kind)).toEqual(sameSlot ? ["incident", "recovery", "incident"] : ["incident"]);
     expect(state.incidents[key]?.id).toBe(sameSlot ? state.outbox[2]?.id : initial.incidents[key]?.id);
   });
+  it.each([false, true])("only retires a skipped overdue slot if it never started (started: %s)", (started) => {
+    const firstSlot = `job:${at}`;
+    let state = reconcileAlerts(emptyWatchdogState(), observe(13), clock(13));
+    const first = started ? [run({ state: "completed" })] : [];
+    const unknown = run({ generation: 2, runId: "unknown", slotId: `job:${clock(60).toISOString()}`,
+      claimedAt: clock(60).toISOString(), startedAt: clock(60).toISOString(), uncertainty: "executor_or_effect_unknown" });
+    const nextJob = job({ nextRunAt: clock(60).toISOString(), lastSkippedSlotId: firstSlot });
+    state = reconcileAlerts(state, observe(61, nextJob, [...first, unknown]), clock(61));
+    const closed = { ...unknown, state: "failed" as const, recoveredAfterReboot: "interrupted" as const, uncertainty: undefined };
+    const failed = run({ generation: 3, runId: "failed", slotId: `job:${clock(120).toISOString()}`, state: "failed" });
+    state = reconcileAlerts(state, observe(121, { ...nextJob, nextRunAt: clock(180).toISOString() }, [...first, closed, failed]), clock(121));
+    expect(state.outbox.map(({ kind }) => kind)).toEqual(started ? ["incident"] : ["incident", "recovery", "incident", "recovery", "incident"]);
+    if (!started) {
+      expect(state.outbox[1]?.status).toBe("missed_window_skipped");
+      expect(state.outbox[2]?.status).toMatch(/^unknown_execution:/);
+      expect(state.outbox[3]?.status).toBe("reboot_interruption_closed");
+      expect(state.outbox[4]?.status).toMatch(/^failed_outcome:/);
+    }
+  });
   it("keeps a due-slot alert bound to its slot across replacement of an unstarted claim", () => {
     const slotId = `job:${at}`;
     const claim = run({ slotId, state: "claimed", claimedAt: clock(14).toISOString(), startedAt: undefined });

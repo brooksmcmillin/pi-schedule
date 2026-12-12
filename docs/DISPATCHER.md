@@ -86,6 +86,8 @@ Pre-upgrade runs have no recorded boot identity and must be reconciled once by
 an operator. Do not start a legacy timer
 or edit authority state by hand. Inspect [outcome handling](OUTCOMES.md) before
 downgrading: older builds may reject authority snapshots containing these fields.
+A missed-window skip or dismissal of a self-paused failure can also write new
+snapshot fields without reboot opt-in; coordinate reader upgrades before use.
 
 ## Lifecycle/consumer map and verification
 

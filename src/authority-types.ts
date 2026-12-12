@@ -20,6 +20,7 @@ export interface AuthorityJob extends ScheduledJob {
   cancelled?: boolean;
   manualRequested?: boolean;
   recoveredFailuresDismissedThrough?: number;
+  lastSkippedSlotId?: string;
 }
 
 export interface RunFence {
@@ -73,7 +74,7 @@ export const authorityJobSchema = Type.Object({
   target: Type.Union([Type.Literal("session"), Type.Literal("background")]),
   ownerSessionId: Type.Optional(text), executionCwd: text,
   cancelled: Type.Optional(Type.Boolean()), manualRequested: Type.Optional(Type.Boolean()),
-  recoveredFailuresDismissedThrough: Type.Optional(positive),
+  recoveredFailuresDismissedThrough: Type.Optional(positive), lastSkippedSlotId: Type.Optional(text),
   action: Type.Union([Type.Literal("prompt"), Type.Literal("shell"), Type.Literal("notify"), Type.Literal("message")]),
   command: optionalText,
   wakeOn: Type.Optional(Type.Union([Type.Literal("always"), Type.Literal("failure"), Type.Literal("success"), Type.Literal("never")])),

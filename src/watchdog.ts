@@ -13,7 +13,7 @@ export interface WatchdogConfig { maintenanceUntil?: string; maintenanceJobIds?:
 type SettledRun = Pick<AuthorityRun, "generation" | "slotId">;
 export interface Observation {
   key: string; status: string; incident: boolean; jobId?: string; slotId?: string; successfulRunId?: string;
-  runGeneration?: number;
+  runGeneration?: number; skippedSlotId?: string;
   dismissedFailures?: SettledRun[]; closedInterruptions?: SettledRun[];
   soleFailure?: { generation: number; endedAt: string };
 }
@@ -73,6 +73,8 @@ export function inspectWatchdog(snapshot: AuthorityState, health: DispatcherHeal
     const key = `${snapshot.storeId}:job:${job.id}`;
     let successfulRunId: string | undefined;
     const runs = snapshot.runs.filter((run) => run.jobId === job.id);
+    const skippedSlotId = job.lastSkippedSlotId !== idempotencyKeyFor(job) &&
+      !runs.some((run) => run.slotId === job.lastSkippedSlotId && run.startedAt) ? job.lastSkippedSlotId : undefined;
     const dismissedFailures = runs
       .filter((run) => run.generation <= (job.recoveredFailuresDismissedThrough ?? 0) && isDismissibleFailure(run))
       .map(({ generation, slotId }) => ({ generation, slotId }));
@@ -88,6 +90,7 @@ export function inspectWatchdog(snapshot: AuthorityState, health: DispatcherHeal
       key, jobId: job.id, status, incident, slotId: run?.slotId ?? (incident ? idempotencyKeyFor(job) : undefined), successfulRunId,
       dismissedFailures: dismissedFailures.length ? dismissedFailures : undefined,
       closedInterruptions: closedInterruptions.length ? closedInterruptions : undefined,
+      skippedSlotId,
       soleFailure: !otherFailure && failure?.endedAt ? { generation: failure.generation, endedAt: failure.endedAt } : undefined,
       runGeneration: incident && run?.state !== "claimed" ? run?.generation : undefined,
     });
@@ -151,8 +154,9 @@ export function reconcileAlerts(previous: WatchdogState, observations: Observati
     const dismissed = observed?.dismissedFailures?.some((run) => hasBinding ? matches(run) :
       !observed.incident && run.generation === legacyFailure?.generation);
     const interruptionClosed = hasBinding && observed?.closedInterruptions?.some(matches);
+    const skipped = generation === undefined && incident.slotId !== undefined && incident.slotId === observed?.skippedSlotId;
     const newSuccess = observed?.successfulRunId && observed.successfulRunId !== incident.successfulRunId;
-    if (!dismissed && !interruptionClosed && !newSuccess) {
+    if (!dismissed && !interruptionClosed && !skipped && !newSuccess) {
       if (observed?.incident) {
         incident.status = observed.status;
         if (legacyFailure && legacyFailure.generation === observed.runGeneration) {
@@ -164,7 +168,7 @@ export function reconcileAlerts(previous: WatchdogState, observations: Observati
       if (observed && ["running", "scheduled", "due", "terminated_outcome_pending", "clock_adjustment"].includes(observed.status)) continue;
     }
     const status = dismissed ? "disabled" : newSuccess ? "successful_application_completion" :
-      interruptionClosed ? "reboot_interruption_closed" : observed?.status ?? "job_removed";
+      interruptionClosed ? "reboot_interruption_closed" : skipped ? "missed_window_skipped" : observed?.status ?? "job_removed";
     state.outbox.push({ id: randomUUID(), key, kind: "recovery", status, at: now.toISOString(), attempts: 0 });
     delete state.incidents[key];
   }

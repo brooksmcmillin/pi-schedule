@@ -104,7 +104,7 @@ it.each([
       now = new Date(Date.parse(next) + 16 * 60_000);
       dispatcher.scan();
       const skipped = dispatcher.store.snapshot();
-      expect(skipped.jobs[0]?.job).toMatchObject({ lastStatus: "skipped", lastError: "missed_window" });
+      expect(skipped.jobs[0]?.job).toMatchObject({ lastStatus: "skipped", lastError: "missed_window", lastSkippedSlotId: `job:${next}` });
       expect(Date.parse(skipped.jobs[0]!.job.nextRunAt)).toBeGreaterThan(now.getTime());
       expect(skipped.runs).toEqual(snapshot.runs);
       expect(execute).not.toHaveBeenCalled();
