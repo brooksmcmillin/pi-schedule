@@ -10,10 +10,11 @@ import { writePrivateJson, type DispatcherHealth } from "./watchdog-health.js";
 const MINUTE = 60_000;
 export const WATCHDOG_LIMITS = { healthMs: 2 * MINUTE, startMs: 2 * MINUTE, completionMs: 12 * MINUTE };
 export interface WatchdogConfig { maintenanceUntil?: string; maintenanceJobIds?: string[] }
+type SettledRun = Pick<AuthorityRun, "generation" | "slotId" | "claimedAt">;
 export interface Observation {
   key: string; status: string; incident: boolean; jobId?: string; slotId?: string; successfulRunId?: string;
   runGeneration?: number; claimedAt?: string;
-  dismissedFailures?: Pick<AuthorityRun, "generation" | "slotId" | "claimedAt">[];
+  dismissedFailures?: SettledRun[]; closedInterruptions?: SettledRun[];
 }
 export interface AlertEvent { id: string; key: string; kind: "incident" | "recovery"; status: string; at: string; attempts: number; delivered?: boolean }
 interface OpenIncident {
@@ -75,10 +76,15 @@ export function inspectWatchdog(snapshot: AuthorityState, health: DispatcherHeal
       .filter((run) => run.generation <= (job.recoveredFailuresDismissedThrough ?? 0) && isDismissibleFailure(run))
       .map(({ generation, slotId, claimedAt }) => ({ generation, slotId, claimedAt }));
     const dismissedGenerations = new Set(dismissedFailures.map((run) => run.generation));
+    const closedInterruptions = runs
+      .filter((run) => run.recoveredAfterReboot === "interrupted" && !runFailedOutcome(run))
+      .map(({ generation, slotId, claimedAt }) => ({ generation, slotId, claimedAt }));
     const add = (status: string, incident = false, run?: AuthorityRun) => observations.push({
       key, jobId: job.id, status, incident, slotId: run?.slotId ?? (incident ? idempotencyKeyFor(job) : undefined), successfulRunId,
       dismissedFailures: dismissedFailures.length ? dismissedFailures : undefined,
-      runGeneration: incident ? run?.generation : undefined, claimedAt: incident ? run?.claimedAt : undefined,
+      closedInterruptions: closedInterruptions.length ? closedInterruptions : undefined,
+      runGeneration: incident && run?.state !== "claimed" ? run?.generation : undefined,
+      claimedAt: incident ? run?.claimedAt : undefined,
     });
     if (maintenance || config.maintenanceJobIds?.includes(job.id)) { add("maintenance"); continue; }
     if (job.cancelled) { add("disabled"); continue; }
@@ -131,22 +137,24 @@ export function reconcileAlerts(previous: WatchdogState, observations: Observati
     const generation = incident.runGeneration ?? incident.dismissibleFailureGeneration;
     const opening = openings.get(incident.id);
     const openedAt = Date.parse(opening?.at ?? "");
-    const dismissed = observed?.dismissedFailures?.some((run) => {
+    const matches = (run: SettledRun) => {
       if (generation !== undefined) return run.generation === generation;
       if (incident.slotId !== undefined) return run.slotId === incident.slotId;
       // Legacy alerts have no run/slot identity. Split only with evidence of a distinct later run.
-      const oldRunAt = /^(start|completion)_overdue:/.test(opening?.status ?? "") && run.slotId.startsWith(`${observed.jobId}:`)
-        ? Date.parse(run.slotId.slice(`${observed.jobId}:`.length)) : Date.parse(run.claimedAt);
-      return oldRunAt <= openedAt && openedAt < Date.parse(observed.claimedAt ?? "") &&
-        observed.runGeneration !== undefined && run.generation < observed.runGeneration;
-    });
+      const oldRunAt = /^(start|completion)_overdue:/.test(opening?.status ?? "") && run.slotId.startsWith(`${observed?.jobId}:`)
+        ? Date.parse(run.slotId.slice(`${observed?.jobId}:`.length)) : Date.parse(run.claimedAt);
+      return oldRunAt <= openedAt && openedAt < Date.parse(observed?.claimedAt ?? "") &&
+        observed?.runGeneration !== undefined && run.generation < observed.runGeneration;
+    };
+    const dismissed = observed?.dismissedFailures?.some(matches);
+    const interruptionClosed = observed?.closedInterruptions?.some(matches);
     const newSuccess = observed?.successfulRunId && observed.successfulRunId !== incident.successfulRunId;
-    if (!dismissed && !newSuccess) {
+    if (!dismissed && !interruptionClosed && !newSuccess) {
       if (observed?.incident) {
         incident.status = observed.status;
-        // Only refine a slot binding when its own run appears. Old state may not have a slot at all.
-        if (generation === undefined && (!incident.slotId || incident.slotId === observed.slotId) &&
-          (!opening || !observed.claimedAt || Date.parse(observed.claimedAt) <= openedAt || incident.slotId !== undefined)) {
+        // Keep an original slot binding across pre-start claim replacement. Only backfill old unbound state.
+        if (generation === undefined && incident.slotId === undefined &&
+          (!opening || !observed.claimedAt || Date.parse(observed.claimedAt) <= openedAt)) {
           incident.runGeneration = observed.runGeneration;
         }
         continue;
@@ -154,7 +162,8 @@ export function reconcileAlerts(previous: WatchdogState, observations: Observati
       // A new attempt or clock rollback is not recovery on its own.
       if (observed && ["running", "scheduled", "due", "terminated_outcome_pending", "clock_adjustment"].includes(observed.status)) continue;
     }
-    const status = dismissed ? "disabled" : newSuccess ? "successful_application_completion" : observed?.status ?? "job_removed";
+    const status = dismissed ? "disabled" : newSuccess ? "successful_application_completion" :
+      interruptionClosed ? "reboot_interruption_closed" : observed?.status ?? "job_removed";
     state.outbox.push({ id: randomUUID(), key, kind: "recovery", status, at: now.toISOString(), attempts: 0 });
     delete state.incidents[key];
   }
