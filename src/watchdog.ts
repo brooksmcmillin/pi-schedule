@@ -4,6 +4,7 @@ import { Type } from "typebox";
 import { Value } from "typebox/value";
 import type { AuthorityJob, AuthorityRun, AuthorityState } from "./authority-types.js";
 import { applicationSucceeded, isDismissibleFailure, runFailedOutcome } from "./outcome.js";
+import { idempotencyKeyFor } from "./policy.js";
 import { writePrivateJson, type DispatcherHealth } from "./watchdog-health.js";
 
 const MINUTE = 60_000;
@@ -11,11 +12,12 @@ export const WATCHDOG_LIMITS = { healthMs: 2 * MINUTE, startMs: 2 * MINUTE, comp
 export interface WatchdogConfig { maintenanceUntil?: string; maintenanceJobIds?: string[] }
 export interface Observation {
   key: string; status: string; incident: boolean; jobId?: string; slotId?: string; successfulRunId?: string;
-  runGeneration?: number; dismissedFailureGenerations?: number[];
+  runGeneration?: number; claimedAt?: string;
+  dismissedFailures?: Pick<AuthorityRun, "generation" | "slotId" | "claimedAt">[];
 }
 export interface AlertEvent { id: string; key: string; kind: "incident" | "recovery"; status: string; at: string; attempts: number; delivered?: boolean }
 interface OpenIncident {
-  id: string; status: string; successfulRunId?: string; runGeneration?: number;
+  id: string; status: string; successfulRunId?: string; runGeneration?: number; slotId?: string;
   dismissibleFailureGeneration?: number; // Older persisted alerts only bound already-classified failures.
 }
 export interface WatchdogState { version: 1; incidents: Record<string, OpenIncident>; outbox: AlertEvent[] }
@@ -23,7 +25,7 @@ export const emptyWatchdogState = (): WatchdogState => ({ version: 1, incidents:
 const stateSchema = Type.Object({
   version: Type.Literal(1),
   incidents: Type.Record(Type.String(), Type.Object({
-    id: Type.String(), status: Type.String(), successfulRunId: Type.Optional(Type.String()),
+    id: Type.String(), status: Type.String(), successfulRunId: Type.Optional(Type.String()), slotId: Type.Optional(Type.String()),
     runGeneration: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER })),
     dismissibleFailureGeneration: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER })),
   })),
@@ -69,13 +71,14 @@ export function inspectWatchdog(snapshot: AuthorityState, health: DispatcherHeal
     const key = `${snapshot.storeId}:job:${job.id}`;
     let successfulRunId: string | undefined;
     const runs = snapshot.runs.filter((run) => run.jobId === job.id);
-    const dismissedFailureGenerations = new Set(runs
+    const dismissedFailures = runs
       .filter((run) => run.generation <= (job.recoveredFailuresDismissedThrough ?? 0) && isDismissibleFailure(run))
-      .map((run) => run.generation));
+      .map(({ generation, slotId, claimedAt }) => ({ generation, slotId, claimedAt }));
+    const dismissedGenerations = new Set(dismissedFailures.map((run) => run.generation));
     const add = (status: string, incident = false, run?: AuthorityRun) => observations.push({
-      key, jobId: job.id, status, incident, slotId: run?.slotId, successfulRunId,
-      dismissedFailureGenerations: dismissedFailureGenerations.size ? [...dismissedFailureGenerations] : undefined,
-      runGeneration: incident ? run?.generation : undefined,
+      key, jobId: job.id, status, incident, slotId: run?.slotId ?? (incident ? idempotencyKeyFor(job) : undefined), successfulRunId,
+      dismissedFailures: dismissedFailures.length ? dismissedFailures : undefined,
+      runGeneration: incident ? run?.generation : undefined, claimedAt: incident ? run?.claimedAt : undefined,
     });
     if (maintenance || config.maintenanceJobIds?.includes(job.id)) { add("maintenance"); continue; }
     if (job.cancelled) { add("disabled"); continue; }
@@ -86,7 +89,7 @@ export function inspectWatchdog(snapshot: AuthorityState, health: DispatcherHeal
     // A new attempt does not erase a previous failed/overdue outcome until success or explicit dismissal.
     const unresolved = runs.slice(0, runs.findIndex(successful) < 0 ? runs.length : runs.findIndex(successful))
       .filter((run) => (run.state !== "interrupted" || run.startedAt) &&
-        !dismissedFailureGenerations.has(run.generation));
+        !dismissedGenerations.has(run.generation));
     const disabled = !job.enabled && !job.terminated;
     const bad = unresolved.find(disabled ? isDismissibleFailure : runFailedOutcome);
     if (bad) {
@@ -122,16 +125,30 @@ export function inspectWatchdog(snapshot: AuthorityState, health: DispatcherHeal
 export function reconcileAlerts(previous: WatchdogState, observations: Observation[], now: Date): WatchdogState {
   const state = structuredClone(previous);
   const current = new Map(observations.map((entry) => [entry.key, entry]));
+  const openings = new Map(state.outbox.filter((event) => event.kind === "incident").map((event) => [event.id, event]));
   for (const [key, incident] of Object.entries(state.incidents)) {
     const observed = current.get(key);
     const generation = incident.runGeneration ?? incident.dismissibleFailureGeneration;
-    const dismissed = generation !== undefined && observed?.dismissedFailureGenerations?.includes(generation);
+    const opening = openings.get(incident.id);
+    const openedAt = Date.parse(opening?.at ?? "");
+    const dismissed = observed?.dismissedFailures?.some((run) => {
+      if (generation !== undefined) return run.generation === generation;
+      if (incident.slotId !== undefined) return run.slotId === incident.slotId;
+      // Legacy alerts have no run/slot identity. Split only with evidence of a distinct later run.
+      const oldRunAt = /^(start|completion)_overdue:/.test(opening?.status ?? "") && run.slotId.startsWith(`${observed.jobId}:`)
+        ? Date.parse(run.slotId.slice(`${observed.jobId}:`.length)) : Date.parse(run.claimedAt);
+      return oldRunAt <= openedAt && openedAt < Date.parse(observed.claimedAt ?? "") &&
+        observed.runGeneration !== undefined && run.generation < observed.runGeneration;
+    });
     const newSuccess = observed?.successfulRunId && observed.successfulRunId !== incident.successfulRunId;
     if (!dismissed && !newSuccess) {
       if (observed?.incident) {
         incident.status = observed.status;
-        // Keep the original binding even if a newer failed attempt changes the observed reason.
-        incident.runGeneration = generation ?? observed.runGeneration;
+        // Only refine a slot binding when its own run appears. Old state may not have a slot at all.
+        if (generation === undefined && (!incident.slotId || incident.slotId === observed.slotId) &&
+          (!opening || !observed.claimedAt || Date.parse(observed.claimedAt) <= openedAt || incident.slotId !== undefined)) {
+          incident.runGeneration = observed.runGeneration;
+        }
         continue;
       }
       // A new attempt or clock rollback is not recovery on its own.
@@ -145,7 +162,8 @@ export function reconcileAlerts(previous: WatchdogState, observations: Observati
     if (!observed.incident || state.incidents[observed.key]) continue;
     const id = randomUUID();
     state.incidents[observed.key] = {
-      id, status: observed.status, successfulRunId: observed.successfulRunId, runGeneration: observed.runGeneration,
+      id, status: observed.status, successfulRunId: observed.successfulRunId,
+      runGeneration: observed.runGeneration, slotId: observed.slotId,
     };
     state.outbox.push({ id, key: observed.key, kind: "incident", status: observed.status, at: now.toISOString(), attempts: 0 });
   }

@@ -112,8 +112,12 @@ reports invalid/failing receipts and a failed or overdue next run. A deliberate
 `missedWindow=skip` advance is not an incident. A failed run that pauses itself
 still alerts. An explicit disable dismisses those and recovered failures through
 the current run generation, even if the job is re-enabled between watchdog
-checks. A later failure can open a new incident. History labels the interruption
-and does not invent completion or notification success.
+checks. A later failure can open a new incident. The watchdog matches dismissal
+by run generation or, for an alert raised before a run starts, by scheduled slot.
+For older alerts without either identity, it uses the opening time and retained
+run history to distinguish a later failure; without that evidence it keeps the
+existing incident open. History labels the interruption and does not invent
+completion or notification success.
 
 Protocol v2 rejects v1 clients before mutation, because a v1 receiver acknowledges
 handoff as completion. Reload clients and restart dispatcher together. Schema v1

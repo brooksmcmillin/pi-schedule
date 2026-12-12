@@ -167,13 +167,40 @@ describe("durable incident reconciliation", () => {
       const next = run({ generation: 3, runId: "next", slotId: `job:${clock(5).toISOString()}`, state: "failed" });
       const reenabled = { ...scheduled, recoveredFailuresDismissedThrough: 2 };
       const observations = observe(6, reenabled, [older, resolved, next]);
-      expect(JSON.parse(JSON.stringify(observations))[1]?.dismissedFailureGenerations).toEqual(dismissed ? [1, 2] : [1]);
+      expect(JSON.parse(JSON.stringify(observations))[1]?.dismissedFailures.map((entry: AuthorityRun) => entry.generation))
+        .toEqual(dismissed ? [1, 2] : [1]);
       persistAlerts(path, observations, clock(6));
       const state = persistAlerts(path, observations, clock(7));
       expect(state.outbox.map((event) => event.kind)).toEqual(dismissed ? ["incident", "recovery", "incident"] : ["incident"]);
       expect(state.incidents[key]?.id).toBe(dismissed ? state.outbox[2]?.id : original.id);
       if (dismissed) expect(state.outbox[1]).toMatchObject({ key, status: "disabled" });
     } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+  it.each([true, false])("only retires the overdue slot that was dismissed (%s)", (sameSlot) => {
+    const key = "store:job:job";
+    const initial = reconcileAlerts(emptyWatchdogState(), observe(13), clock(13));
+    expect(initial.incidents[key]?.status).toMatch(/^completion_overdue/);
+    const dismissed = run({ slotId: `job:${clock(sameSlot ? 0 : -60).toISOString()}`,
+      state: "failed", claimedAt: clock(14).toISOString(), recoveredAfterReboot: "worker_error" });
+    const next = run({ generation: 2, runId: "next", slotId: `job:${clock(60).toISOString()}`, state: "failed" });
+    const reenabled = job({ nextRunAt: clock(120).toISOString(), recoveredFailuresDismissedThrough: 1 });
+    const observations = observe(61, reenabled, [dismissed, next]);
+    const state = reconcileAlerts(JSON.parse(JSON.stringify(initial)), observations, clock(61));
+    expect(state.outbox.map((event) => event.kind)).toEqual(sameSlot ? ["incident", "recovery", "incident"] : ["incident"]);
+    expect(state.incidents[key]?.id).toBe(sameSlot ? state.outbox[2]?.id : initial.incidents[key]?.id);
+  });
+  it.each([true, false])("splits a legacy alert only when dismissal and the next run bracket its opening (%s)", (distinct) => {
+    const key = "store:job:job";
+    const status = "failed_outcome: inspect run/application/notification receipt; reconcile before any replay";
+    const legacy = { version: 1 as const, incidents: { [key]: { id: "original", status } },
+      outbox: [{ id: "original", key, kind: "incident" as const, status, at: clock(3).toISOString(), attempts: 1 }] };
+    const dismissed = run({ state: "completed", receipt: { ...receipt, application: "failed", pauseAfterRun: true } });
+    const next = run({ generation: 2, runId: "next", slotId: `job:${clock(60).toISOString()}`, state: "failed",
+      claimedAt: clock(distinct ? 60 : 2).toISOString() });
+    const reenabled = job({ nextRunAt: clock(120).toISOString(), recoveredFailuresDismissedThrough: 1 });
+    const state = reconcileAlerts(legacy, observe(61, reenabled, [dismissed, next]), clock(61));
+    expect(state.outbox.map((event) => event.kind)).toEqual(distinct ? ["incident", "recovery", "incident"] : ["incident"]);
+    expect(state.incidents[key]?.id).toBe(distinct ? state.outbox[2]?.id : "original");
   });
   it("reads a legacy open incident and binds it when its recovered failure is observed", () => {
     const root = mkdtempSync(join(tmpdir(), "watchdog-legacy-"));
