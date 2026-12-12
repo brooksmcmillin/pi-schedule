@@ -322,12 +322,15 @@ export class Dispatcher {
     const boot = this.bootIdentity;
     if (!this.canResumeAfterReboot(job) || !boot || !run.bootIdentity || boot === run.bootIdentity ||
         boot.split(":")[0] !== run.bootIdentity.split(":")[0]) return false;
+    const at = this.now();
+    const after = this.cadenceFloor(job, new Date(Math.max(at.getTime(), Date.parse(run.startedAt ?? run.claimedAt))), history);
+    const next = nextAfter(job.schedule, after);
+    // Keep the normal unknown-execution fence if this job cannot advance safely.
+    if (!Number.isFinite(next.getTime())) return false;
     const directory = join(this.resultsDir, run.runId);
     const workerError = workerRecordedError(directory, run.runId, job.id);
     const result = readPromptReceipt(directory, run.runId, job.id);
-    const at = this.now();
-    const after = this.cadenceFloor(job, new Date(Math.max(at.getTime(), Date.parse(run.startedAt ?? run.claimedAt))), history);
-    this.store.acknowledge(fenceFor(run), "failed", nextAfter(job.schedule, after).toISOString(), at.toISOString(),
+    this.store.acknowledge(fenceFor(run), "failed", next.toISOString(), at.toISOString(),
       workerError ? "Worker recorded an execution error before reboot" : "Host reboot interrupted execution; advance cadence without replaying this slot",
       undefined, { ...result, recoveredAfterReboot: workerError ? "worker_error" : "interrupted" });
     return true;

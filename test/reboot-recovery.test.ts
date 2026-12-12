@@ -180,6 +180,32 @@ it.each([
   }
 });
 
+it("starts other jobs when a rebooted run would overflow the next interval date", async () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-reboot-overflow-"));
+  const execute = vi.fn(async (_delivery: Delivery) => ({}));
+  const dispatcher = new Dispatcher({ home, now: () => new Date(at), bootIdentity: () => boot(2),
+    resumeAfterRebootJobIds: ["overflow"], execute });
+  try {
+    for (const id of ["overflow", "healthy"]) {
+      dispatcher.store.addJob({ id, name: id, prompt: "synthetic", target: "background", executionCwd: home,
+        action: "prompt", schedule: { type: "interval", everyMs: id === "overflow" ? 8_640_000_000_000_000 : 3600_000, every: "fixture" },
+        scope: "global", enabled: true, missedWindow: "catch_up_one", tier: "mutate", createdAt: at, updatedAt: at,
+        nextRunAt: at, lastRunAt: null, runCount: 0, lastStatus: null });
+    }
+    const prior = dispatcher.store.claim("overflow", `overflow:${at}`, "prior", "fixture", at);
+    dispatcher.store.start(prior, at, boot(1));
+    await dispatcher.start();
+    await vi.waitFor(() => expect(dispatcher.store.snapshot().runs.find((run) => run.jobId === "healthy")?.state).toBe("completed"));
+    expect(dispatcher.store.snapshot().runs.find((run) => run.runId === prior.runId)).toMatchObject({
+      state: "started", uncertainty: "executor_or_effect_unknown",
+    });
+    expect(execute.mock.calls.map(([{ fence }]) => fence.jobId)).toEqual(["healthy"]);
+  } finally {
+    await dispatcher.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 it("identifies a valid machine and boot without publishing the raw machine ID", () => {
   const machine = "a".repeat(32);
   const kernel = boot(1).split(":")[1]!;
