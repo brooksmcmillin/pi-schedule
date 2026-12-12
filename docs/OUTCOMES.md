@@ -109,9 +109,11 @@ missing receipts remain unverified. A valid persisted receipt is retained,
 including any `pauseAfterRun` request; normal run caps and disablement still apply.
 The watchdog does not page for the recovered interruption itself, but still
 reports invalid/failing receipts and a failed or overdue next run. A deliberate
-`missedWindow=skip` advance is not an incident. An explicit disable dismisses
-previous recovered failures; an automatic receipt pause alone does not. History
-labels the interruption and does not invent completion or notification success.
+`missedWindow=skip` advance is not an incident. A failed run that pauses itself
+still alerts. An explicit disable dismisses those and recovered failures through
+the current run generation, even if the job is re-enabled between watchdog
+checks. A later failure can open a new incident. History labels the interruption
+and does not invent completion or notification success.
 
 Protocol v2 rejects v1 clients before mutation, because a v1 receiver acknowledges
 handoff as completion. Reload clients and restart dispatcher together. Schema v1

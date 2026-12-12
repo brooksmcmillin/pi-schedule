@@ -3,19 +3,26 @@ import { readFileSync } from "node:fs";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import type { AuthorityJob, AuthorityRun, AuthorityState } from "./authority-types.js";
-import { applicationSucceeded } from "./outcome.js";
+import { applicationSucceeded, isDismissibleFailure, runFailedOutcome } from "./outcome.js";
 import { writePrivateJson, type DispatcherHealth } from "./watchdog-health.js";
 
 const MINUTE = 60_000;
 export const WATCHDOG_LIMITS = { healthMs: 2 * MINUTE, startMs: 2 * MINUTE, completionMs: 12 * MINUTE };
 export interface WatchdogConfig { maintenanceUntil?: string; maintenanceJobIds?: string[] }
-export interface Observation { key: string; status: string; incident: boolean; jobId?: string; slotId?: string; successfulRunId?: string }
+export interface Observation {
+  key: string; status: string; incident: boolean; jobId?: string; slotId?: string; successfulRunId?: string;
+  dismissibleFailureGeneration?: number; recoveredFailuresDismissedThrough?: number;
+}
 export interface AlertEvent { id: string; key: string; kind: "incident" | "recovery"; status: string; at: string; attempts: number; delivered?: boolean }
-export interface WatchdogState { version: 1; incidents: Record<string, { id: string; status: string; successfulRunId?: string }>; outbox: AlertEvent[] }
+interface OpenIncident { id: string; status: string; successfulRunId?: string; dismissibleFailureGeneration?: number }
+export interface WatchdogState { version: 1; incidents: Record<string, OpenIncident>; outbox: AlertEvent[] }
 export const emptyWatchdogState = (): WatchdogState => ({ version: 1, incidents: {}, outbox: [] });
 const stateSchema = Type.Object({
   version: Type.Literal(1),
-  incidents: Type.Record(Type.String(), Type.Object({ id: Type.String(), status: Type.String(), successfulRunId: Type.Optional(Type.String()) })),
+  incidents: Type.Record(Type.String(), Type.Object({
+    id: Type.String(), status: Type.String(), successfulRunId: Type.Optional(Type.String()),
+    dismissibleFailureGeneration: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER })),
+  })),
   outbox: Type.Array(Type.Object({
     id: Type.String(), key: Type.String(), kind: Type.Union([Type.Literal("incident"), Type.Literal("recovery")]),
     status: Type.String(), at: Type.String(), attempts: Type.Integer({ minimum: 0 }), delivered: Type.Optional(Type.Boolean()),
@@ -57,27 +64,29 @@ export function inspectWatchdog(snapshot: AuthorityState, health: DispatcherHeal
   for (const { job } of snapshot.jobs) {
     const key = `${snapshot.storeId}:job:${job.id}`;
     let successfulRunId: string | undefined;
-    const add = (status: string, incident = false, run?: AuthorityRun) => observations.push({ key, jobId: job.id, status, incident, slotId: run?.slotId, successfulRunId });
+    const { recoveredFailuresDismissedThrough } = job;
+    const add = (status: string, incident = false, run?: AuthorityRun) => observations.push({
+      key, jobId: job.id, status, incident, slotId: run?.slotId, successfulRunId, recoveredFailuresDismissedThrough,
+      dismissibleFailureGeneration: incident && run && isDismissibleFailure(run) ? run.generation : undefined,
+    });
     if (maintenance || config.maintenanceJobIds?.includes(job.id)) { add("maintenance"); continue; }
     if (job.cancelled) { add("disabled"); continue; }
     const runs = snapshot.runs.filter((run) => run.jobId === job.id).sort((a, b) => b.generation - a.generation);
     successfulRunId = runs.find(successful)?.runId;
     const latest = runs[0];
     const running = runs.find(active);
-    const failedOutcome = (run: AuthorityRun) => (run.state === "failed" && run.recoveredAfterReboot !== "interrupted") || run.receiptInvalid ||
-      run.receipt?.notification === "failed" || (run.receipt && !applicationSucceeded(run.receipt) && run.receipt.application !== "unverified");
-    // A new attempt does not erase a previous failed/overdue outcome until success.
+    // A new attempt does not erase a previous failed/overdue outcome until success or explicit dismissal.
     const unresolved = runs.slice(0, runs.findIndex(successful) < 0 ? runs.length : runs.findIndex(successful))
       .filter((run) => (run.state !== "interrupted" || run.startedAt) &&
-        (!run.recoveredAfterReboot || run.generation > (job.recoveredFailuresDismissedThrough ?? 0)));
-    if (!job.enabled && !job.terminated) {
-      const recoveredFailure = unresolved.find((run) => run.recoveredAfterReboot && failedOutcome(run));
-      if (recoveredFailure) add("failed_outcome: inspect recovered run/application/notification receipt", true, recoveredFailure);
-      else add("disabled");
+        !(run.generation <= (recoveredFailuresDismissedThrough ?? 0) && isDismissibleFailure(run)));
+    const disabled = !job.enabled && !job.terminated;
+    const bad = unresolved.find(disabled ? isDismissibleFailure : runFailedOutcome);
+    if (bad) {
+      add(disabled && bad.recoveredAfterReboot ? "failed_outcome: inspect recovered run/application/notification receipt" :
+        "failed_outcome: inspect run/application/notification receipt; reconcile before any replay", true, bad);
       continue;
     }
-    const bad = unresolved.find(failedOutcome);
-    if (bad) { add("failed_outcome: inspect run/application/notification receipt; reconcile before any replay", true, bad); continue; }
+    if (disabled) { add("disabled"); continue; }
     if (running?.uncertainty) { add("unknown_execution: reconcile executor and external effects; do not retry blindly", true, running); continue; }
     if (running?.startedAt && at - Date.parse(running.startedAt) > WATCHDOG_LIMITS.completionMs && job.action === "prompt") {
       add("stale_running: inspect executor; watchdog never stops or retries it", true, running); continue;
@@ -107,18 +116,29 @@ export function reconcileAlerts(previous: WatchdogState, observations: Observati
   const current = new Map(observations.map((entry) => [entry.key, entry]));
   for (const [key, incident] of Object.entries(state.incidents)) {
     const observed = current.get(key);
+    const dismissed = incident.dismissibleFailureGeneration !== undefined &&
+      incident.dismissibleFailureGeneration <= (observed?.recoveredFailuresDismissedThrough ?? 0);
     const newSuccess = observed?.successfulRunId && observed.successfulRunId !== incident.successfulRunId;
-    if (observed?.incident && !newSuccess) { incident.status = observed.status; continue; }
-    // A new attempt/clock rollback is not recovery, but an intervening successful generation is.
-    if (!newSuccess && observed && ["running", "scheduled", "due", "terminated_outcome_pending", "clock_adjustment"].includes(observed.status)) continue;
-    const status = newSuccess ? "successful_application_completion" : observed?.status ?? "job_removed";
+    if (!dismissed && !newSuccess) {
+      if (observed?.incident) {
+        incident.status = observed.status;
+        // Keep the original binding even if a newer failed attempt changes the observed reason.
+        incident.dismissibleFailureGeneration ??= observed.dismissibleFailureGeneration;
+        continue;
+      }
+      // A new attempt or clock rollback is not recovery on its own.
+      if (observed && ["running", "scheduled", "due", "terminated_outcome_pending", "clock_adjustment"].includes(observed.status)) continue;
+    }
+    const status = dismissed ? "disabled" : newSuccess ? "successful_application_completion" : observed?.status ?? "job_removed";
     state.outbox.push({ id: randomUUID(), key, kind: "recovery", status, at: now.toISOString(), attempts: 0 });
     delete state.incidents[key];
   }
   for (const observed of observations) {
     if (!observed.incident || state.incidents[observed.key]) continue;
     const id = randomUUID();
-    state.incidents[observed.key] = { id, status: observed.status, successfulRunId: observed.successfulRunId };
+    state.incidents[observed.key] = {
+      id, status: observed.status, successfulRunId: observed.successfulRunId, dismissibleFailureGeneration: observed.dismissibleFailureGeneration,
+    };
     state.outbox.push({ id, key: observed.key, kind: "incident", status: observed.status, at: now.toISOString(), attempts: 0 });
   }
   return state;

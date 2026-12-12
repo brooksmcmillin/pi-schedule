@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AuthorityJob, AuthorityRun, AuthorityState } from "../src/authority-types.js";
@@ -126,6 +126,52 @@ describe("durable incident reconciliation", () => {
     const failed = run({ state: "failed" });
     const newer = run({ runId: "next", generation: 2, startedAt: clock(10).toISOString() });
     expect(jobStatus(11, job(), [failed, newer]).status).toMatch(/^failed_outcome/);
+  });
+  it.each(["scheduled", "next failure"])("retires a recovered generation dismissed between samples: %s", (firstSample) => {
+    const root = mkdtempSync(join(tmpdir(), "watchdog-dismissal-"));
+    try {
+      const path = join(root, "alerts.json");
+      const key = "store:job:job";
+      const recovered = run({ state: "failed", recoveredAfterReboot: "worker_error" });
+      const next = run({ runId: "later", slotId: `job:${clock(5).toISOString()}`, generation: 2, state: "failed", recoveredAfterReboot: "worker_error" });
+      const scheduled = job({ nextRunAt: clock(60).toISOString() });
+      const initial = persistAlerts(path, observe(3, scheduled, [recovered]), clock(3));
+      const original = initial.incidents[key]!;
+      expect(readWatchdogState(path).incidents[key]).toMatchObject({ id: original.id, dismissibleFailureGeneration: 1 });
+      const reenabled = { ...scheduled, recoveredFailuresDismissedThrough: 1 };
+      if (firstSample === "scheduled") {
+        const resolved = persistAlerts(path, observe(4, reenabled, [recovered]), clock(4));
+        expect(resolved.incidents).toEqual({});
+        expect(resolved.outbox.map((event) => event.kind)).toEqual(["incident", "recovery"]);
+      }
+      const observations = observe(6, reenabled, [recovered, next]);
+      persistAlerts(path, observations, clock(6));
+      const state = persistAlerts(path, observations, clock(7));
+      expect(state.outbox.map((event) => event.kind)).toEqual(["incident", "recovery", "incident"]);
+      expect(state.outbox[1]).toMatchObject({ key, status: "disabled" });
+      expect(state.incidents[key]).toMatchObject({ id: state.outbox[2]?.id, dismissibleFailureGeneration: 2 });
+      expect(state.incidents[key]?.id).not.toBe(original.id);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+  it("reads a legacy open incident and binds it when its recovered failure is observed", () => {
+    const root = mkdtempSync(join(tmpdir(), "watchdog-legacy-"));
+    try {
+      const path = join(root, "alerts.json");
+      const key = "store:job:job";
+      const status = "failed_outcome: inspect run/application/notification receipt; reconcile before any replay";
+      const legacy = { version: 1, incidents: { [key]: { id: "original", status } },
+        outbox: [{ id: "original", key, kind: "incident", status, at, attempts: 1, delivered: true }] };
+      writeFileSync(path, JSON.stringify(legacy));
+      expect(readWatchdogState(path)).toEqual(legacy);
+      const recovered = run({ state: "failed", recoveredAfterReboot: "worker_error" });
+      const scheduled = job({ nextRunAt: clock(60).toISOString() });
+      const rebound = persistAlerts(path, observe(3, scheduled, [recovered]), clock(3));
+      expect(rebound.outbox).toEqual(legacy.outbox);
+      expect(rebound.incidents[key]).toMatchObject({ id: "original", dismissibleFailureGeneration: 1 });
+      const resolved = persistAlerts(path, observe(4, { ...scheduled, recoveredFailuresDismissedThrough: 1 }, [recovered]), clock(4));
+      expect(resolved.incidents).toEqual({});
+      expect(resolved.outbox[1]).toMatchObject({ kind: "recovery", status: "disabled" });
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
   it("emits one maintenance/disabled recovery, not a false success claim", () => {
     let state = reconcileAlerts(emptyWatchdogState(), observe(3), clock(3));

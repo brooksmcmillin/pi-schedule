@@ -1,5 +1,6 @@
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
+import type { AuthorityRun } from "./authority-types.js";
 
 export const pauseGuidance = "Set pauseAfterRun=true only when the job as a whole cannot make further useful progress in future runs without human authorization or intervention. Escalating individual items is not a reason to pause, even if every item in the current batch needs human action: keep scanning for new or changed items.";
 
@@ -36,6 +37,15 @@ export function boundReceipt(value: unknown, runId: string, jobId: string): Appl
 
 export function applicationSucceeded(receipt: ApplicationReceipt | undefined): boolean {
   return receipt !== undefined && ["succeeded", "no_candidates", "escalated"].includes(receipt.application);
+}
+
+export function runFailedOutcome(run: AuthorityRun): boolean {
+  return (run.state === "failed" && run.recoveredAfterReboot !== "interrupted") || Boolean(run.receiptInvalid) ||
+    run.receipt?.notification === "failed" || (run.receipt !== undefined && !applicationSucceeded(run.receipt) && run.receipt.application !== "unverified");
+}
+
+export function isDismissibleFailure(run: AuthorityRun): boolean {
+  return runFailedOutcome(run) && Boolean(run.recoveredAfterReboot || (!run.receiptInvalid && run.receipt?.pauseAfterRun));
 }
 
 export function outcomeSummary(run: {

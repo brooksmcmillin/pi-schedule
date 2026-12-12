@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { AuthorityStore, authorityPaths } from "../src/authority-store.js";
 import { bootIdentityFromIds, Dispatcher, type Delivery, type OwnerConnection } from "../src/dispatcher.js";
-import { outcomeSummary } from "../src/outcome.js";
+import { ExecutionFailure, outcomeSummary } from "../src/outcome.js";
 import { inspectWatchdog, reconcileAlerts } from "../src/watchdog.js";
 
 const at = "2026-12-04T17:44:24.000Z";
@@ -22,6 +22,8 @@ it.each([
   { name: "persisted pause request", current: boot(2), previous: boot(1), recover: true, pause: true },
   { name: "daily slot with clock rollback", current: boot(2), previous: boot(1), recover: true, daily: true },
   { name: "manual run after recovery during clock rollback", current: boot(2), previous: boot(1), recover: true, daily: true, followUpManual: true },
+  { name: "deliberate skip after recovery", current: boot(2), previous: boot(1), recover: true, skip: true },
+  { name: "failed follow-up pauses itself", current: boot(2), previous: boot(1), recover: true, followUpPauses: true },
   { name: "early manual slot with clock rollback", current: boot(2), previous: boot(1), recover: true, daily: true, manual: true },
   { name: "invalid oversized receipt", current: boot(2), previous: boot(1), recover: true, failure: "oversized" },
   { name: "mismatched receipt", current: boot(2), previous: boot(1), recover: true, failure: "mismatched" },
@@ -30,7 +32,7 @@ it.each([
   { name: "worker recorded execution failure", current: boot(2), previous: boot(1), recover: true, failure: "worker" },
   { name: "disabled manual attempt with invalid receipt", current: boot(2), previous: boot(1), recover: true, failure: "mismatched", preDisabled: true },
   { name: "next attempt overdue", current: boot(2), previous: boot(1), recover: true, checkOverdue: true },
-])("recovers only eligible runs: $name", async ({ current, previous, recover, disabled, pause, daily, manual, followUpManual, failure, preDisabled, checkOverdue }) => {
+])("recovers only eligible runs: $name", async ({ current, previous, recover, disabled, pause, daily, manual, followUpManual, skip, followUpPauses, failure, preDisabled, checkOverdue }) => {
   const home = mkdtempSync(join(tmpdir(), "pi-reboot-"));
   const localSlot = new Date(at);
   const dailyNext = new Date(localSlot);
@@ -41,7 +43,7 @@ it.each([
   seed.addJob({ id: "job", name: "fixture", prompt: "synthetic", target: "background", executionCwd: home,
     action: "prompt", schedule: daily ? { type: "daily", hour: localSlot.getHours(), minute: localSlot.getMinutes(), at: "17:44" }
       : { type: "interval", everyMs: 4 * 3600_000, every: "4h" }, scope: "global", enabled: !preDisabled,
-    missedWindow: followUpManual ? "skip" : "catch_up_one", tier: "mutate", createdAt: at, updatedAt: at, lastRunAt: null, nextRunAt: at, runCount: 0, lastStatus: null });
+    missedWindow: followUpManual || skip ? "skip" : "catch_up_one", tier: "mutate", createdAt: at, updatedAt: at, lastRunAt: null, nextRunAt: at, runCount: 0, lastStatus: null });
   if (manual) {
     const completed = seed.claim("job", `job:${at}`, "prior", "fixture", at);
     seed.start(completed, at, previous);
@@ -59,7 +61,12 @@ it.each([
       runId: failure === "mismatched" ? "another" : before.runId, jobId: "job", application: failure === "application" ? "failed" : "escalated",
       notification: failure === "notification" ? "failed" : "sent", pauseAfterRun: pause }));
   }
-  const execute = vi.fn(async () => { throw new Error("synthetic next-run failure"); });
+  const execute = vi.fn(async ({ fence }: Delivery) => {
+    if (followUpPauses) throw new ExecutionFailure("synthetic paused failure", {
+      receipt: { version: 1, runId: fence.runId, jobId: fence.jobId, application: "failed", notification: "sent", pauseAfterRun: true },
+    });
+    throw new Error("synthetic next-run failure");
+  });
   const openDispatcher = () => new Dispatcher({ home, now: () => now, bootIdentity: () => current,
     resumeAfterRebootJobIds: disabled ? [] : ["job"], execute });
   let dispatcher = openDispatcher();
@@ -91,6 +98,17 @@ it.each([
     if (checkOverdue) {
       now = new Date(Date.parse(next) + 13 * 60_000);
       expect(jobObservation()?.status).toContain("completion_overdue");
+      return;
+    }
+    if (skip) {
+      now = new Date(Date.parse(next) + 16 * 60_000);
+      dispatcher.scan();
+      const skipped = dispatcher.store.snapshot();
+      expect(skipped.jobs[0]?.job).toMatchObject({ lastStatus: "skipped", lastError: "missed_window" });
+      expect(Date.parse(skipped.jobs[0]!.job.nextRunAt)).toBeGreaterThan(now.getTime());
+      expect(skipped.runs).toEqual(snapshot.runs);
+      expect(execute).not.toHaveBeenCalled();
+      expect(jobObservation()).toMatchObject({ status: "scheduled", incident: false });
       return;
     }
     if (manual) {
@@ -141,7 +159,21 @@ it.each([
     await vi.waitFor(() => expect(dispatcher.store.snapshot().runs[nextIndex]?.state).toBe("failed"));
     expect(execute).toHaveBeenCalledTimes(1);
     expect(dispatcher.store.snapshot().runs[nextIndex]).toMatchObject({ slotId: `job:${next}`, bootIdentity: current });
-    expect(jobObservation()?.status).toContain("failed_outcome");
+    expect(jobObservation()).toMatchObject({ status: expect.stringMatching(/^failed_outcome/), incident: true, slotId: `job:${next}` });
+    if (followUpPauses) {
+      expect(dispatcher.store.snapshot().jobs[0]?.job.enabled).toBe(false);
+      const observations = () => [jobObservation()!];
+      const alerted = reconcileAlerts({ version: 1, incidents: {}, outbox: [] }, observations(), now);
+      dispatcher.request({ op: "edit_job", action: "disable", jobId: "job", cwd: home });
+      dispatcher.request({ op: "edit_job", action: "enable", jobId: "job", cwd: home });
+      now = new Date(now.getTime() + 13 * 60_000);
+      expect(jobObservation()).toMatchObject({ status: "scheduled", incident: false });
+      const dismissed = reconcileAlerts(alerted, observations(), now);
+      expect(dismissed.incidents).toEqual({});
+      expect(dismissed.outbox.map(({ kind, status }) => [kind, status])).toEqual([
+        ["incident", expect.stringMatching(/^failed_outcome/)], ["recovery", "disabled"],
+      ]);
+    }
   } finally {
     await dispatcher.close();
     rmSync(home, { recursive: true, force: true });

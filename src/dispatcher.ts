@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { listenAuthority, type AuthorityRequest } from "./authority-protocol.js";
 import { AuthorityStore, authorityPaths } from "./authority-store.js";
-import { ExecutionFailure, type ExecutionResult } from "./outcome.js";
+import { ExecutionFailure, isDismissibleFailure, type ExecutionResult } from "./outcome.js";
 import { healthPath, writePrivateJson } from "./watchdog-health.js";
 import { AuthorityError, requireText, type AuthorityJob, type AuthorityRun, type RunFence } from "./authority-types.js";
 import { CreateRateLimiter, decideDue, idempotencyKeyFor, LIMITS, nextAfter } from "./policy.js";
@@ -187,7 +187,7 @@ export class Dispatcher {
         const state = request.action === "disable" ? this.store.snapshot() : undefined;
         const generation = state?.jobs.find(({ job }) => job.id === request.jobId)?.generation;
         return this.store.updateJob(request.jobId, (job) => {
-          if (generation && state?.runs.some((run) => run.jobId === job.id && run.recoveredAfterReboot)) {
+          if (generation && state?.runs.some((run) => run.jobId === job.id && isDismissibleFailure(run))) {
             job.recoveredFailuresDismissedThrough = generation;
           }
           job.enabled = request.action === "enable";
