@@ -125,9 +125,9 @@ keeps the existing incident open rather than guessing which run was resolved.
 History labels the interruption and does not invent completion or notification
 success.
 
-Protocol v2 rejects v1 clients before mutation, because a v1 receiver acknowledges
+Protocol v3 also rejects v2 clients before mutation so old receivers cannot execute without the strict fence. Restart the dispatcher and reload clients together. Protocol v2 introduced rejection of v1 clients before mutation, because a v1 receiver acknowledges
 handoff as completion. Reload clients and restart dispatcher together. Schema v1
-continues reading old run rows (with protocol v1 provenance) without inventing new
+continues reading old run rows (with protocol v1/v2 provenance) without inventing new
 evidence. No live migration, installation or policy change is performed here.
 
 ## Focused verification and limits

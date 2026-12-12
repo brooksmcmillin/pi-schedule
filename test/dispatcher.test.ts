@@ -35,6 +35,20 @@ afterEach(async () => {
 });
 
 describe("dispatcher", () => {
+  it.each(["session", "background"] as const)("holds untrusted %s slots until the project is trusted", async (target) => {
+    const { dispatcher, execute } = fixture();
+    dispatcher.store.addJob(job({ scope: "project", projectPath: "/workspace", target, ...(target === "session" ? { ownerSessionId: "owner" } : {}) }));
+    const owner = dispatcher.request({ op: "register_owner", sessionId: "owner", cwd: "/workspace" }) as OwnerConnection;
+    dispatcher.scan();
+    expect(dispatcher.request({ op: "receive", owner, idle: true })).toBeNull();
+    expect(dispatcher.store.snapshot().runs).toHaveLength(0);
+    expect(execute).not.toHaveBeenCalled();
+    dispatcher.request({ op: "trust_project", cwd: "/workspace" });
+    dispatcher.scan();
+    if (target === "session") expect(dispatcher.request({ op: "receive", owner, idle: true })).toMatchObject({ forced: false });
+    else await vi.waitFor(() => expect(execute).toHaveBeenCalledOnce());
+    expect(dispatcher.store.snapshot().runs).toHaveLength(1);
+  });
   it("publishes health only after a successful scan with the injected clock", () => {
     let now = new Date(at);
     const { dispatcher, home } = fixture({ now: () => now });
@@ -128,6 +142,20 @@ describe("dispatcher", () => {
     expect(execute).toHaveBeenCalledTimes(1);
   });
 
+  it("bounds incoming create/update payloads without invalidating historical rows", async () => {
+    const { dispatcher, client } = fixture();
+    await dispatcher.start();
+    const { name, prompt, target, executionCwd, action, schedule, scope, missedWindow, tier } = job();
+    const definition = { name, prompt, target, executionCwd, action, schedule, scope, missedWindow, tier };
+    for (const [key, max] of Object.entries({ name: 200, prompt: 20_000, command: 10_000, successPrompt: 20_000, failurePrompt: 20_000 })) {
+      await expect(client.request({ op: "create_job", definition: { ...definition, [key]: "x".repeat(max + 1) } })).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+    }
+    expect(dispatcher.store.snapshot().jobs).toHaveLength(0);
+    dispatcher.store.addJob(job({ prompt: "x".repeat(20_001), enabled: false }));
+    await expect(client.request({ op: "update_prompt", jobId: "job", cwd: "/workspace", prompt: "y".repeat(20_001) })).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+    expect(dispatcher.store.snapshot().jobs[0]?.job.prompt).toBe("x".repeat(20_001));
+    await expect(client.request({ op: "update_prompt", jobId: "job", cwd: "/workspace", prompt: "y".repeat(20_000) })).resolves.toMatchObject({ prompt: "y".repeat(20_000) });
+  });
   it("rejects forged watchdog closure metadata in create_job", async () => {
     const { dispatcher, client } = fixture();
     await dispatcher.start();

@@ -64,7 +64,7 @@ function slotTime(job: AuthorityJob, run: AuthorityRun): number {
   return run.slotId.startsWith(prefix) ? Date.parse(run.slotId.slice(prefix.length)) : Date.parse(run.claimedAt);
 }
 
-export function inspectWatchdog(snapshot: AuthorityState, health: DispatcherHealth | undefined, now: Date, config: WatchdogConfig = {}): Observation[] {
+export function inspectWatchdog(snapshot: AuthorityState, health: DispatcherHealth | undefined, now: Date, config: WatchdogConfig = {}, isTrusted: (path: string) => boolean = () => false): Observation[] {
   const at = now.getTime();
   const maintenance = Date.parse(config.maintenanceUntil ?? "") > at;
   const healthAge = at - Date.parse(health?.checkedAt ?? "");
@@ -127,6 +127,9 @@ export function inspectWatchdog(snapshot: AuthorityState, health: DispatcherHeal
     }
     if (job.terminated) { add(latest && successful(latest) ? "terminated_success" : "terminated_outcome_pending"); continue; }
     if (at > Date.parse(job.nextRunAt)) {
+      if (job.scope === "project" && !job.manualRequested && (!job.projectPath || !isTrusted(job.projectPath))) {
+        add("waiting_for_project_trust"); continue;
+      }
       // Owner availability is deliberately not inferred from background receipts.
       if (job.target === "session") { add("owner_unavailable_or_busy: waiting for exact idle session"); continue; }
       if (at - Date.parse(job.nextRunAt) > WATCHDOG_LIMITS.completionMs) add("completion_overdue: due slot has no successful completion", true);

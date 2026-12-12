@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { AuthorityClient, listenAuthority, MAX_AUTHORITY_FRAME_BYTES } from "../src/authority-protocol.js";
 import { AuthorityStore, authorityPaths } from "../src/authority-store.js";
-import { type AuthorityJob, type AuthorityRun, type RunFence } from "../src/authority-types.js";
+import { validateState, type AuthorityJob, type AuthorityRun, type RunFence } from "../src/authority-types.js";
 
 const cleanups: (() => void | Promise<void>)[] = [];
 const at = "2026-11-09T00:00:00.000Z";
@@ -50,9 +50,14 @@ describe("private authority protocol", () => {
     expect(await client.request({ op: "add_job", job: definition })).toEqual(definition);
     expect(await client.request({ op: "snapshot" })).toEqual(store.snapshot());
     const run = await client.request({ op: "claim", jobId: definition.id, slotId: "slot-1", ownerId: "dispatcher-1", at }) as AuthorityRun;
-    expect(run).toMatchObject({ jobId: definition.id, slotId: "slot-1", ownerId: "dispatcher-1", generation: 1, protocolVersion: 2, buildId: "test-build" });
+    expect(run).toMatchObject({ jobId: definition.id, slotId: "slot-1", ownerId: "dispatcher-1", generation: 1, protocolVersion: 3, buildId: "test-build" });
     expect(run.runId).toBeTruthy();
     expect(run.storeId).toBe(store.snapshot().storeId);
+    for (const version of [1, 2]) {
+      const history = store.snapshot();
+      history.runs[0]!.protocolVersion = version;
+      expect(() => validateState(history)).not.toThrow();
+    }
     await client.request({ op: "start", fence: fence(run), at });
     await client.request({ op: "interrupt", fence: fence(run), detail: "Stopped fixture executor; no effects", at });
     const replacement = await client.request({ op: "claim", jobId: definition.id, slotId: "slot-1", ownerId: "dispatcher-2", at }) as AuthorityRun;
@@ -67,7 +72,7 @@ describe("private authority protocol", () => {
 
   it.each([
     { protocolVersion: 0, schemaVersion: 1 }, { protocolVersion: 1, schemaVersion: 1 },
-    { protocolVersion: 2, schemaVersion: 2 }, { schemaVersion: 1 },
+    { protocolVersion: 2, schemaVersion: 1 }, { protocolVersion: 3, schemaVersion: 2 }, { schemaVersion: 1 },
   ])("rejects incompatible client $protocolVersion/$schemaVersion before mutation", async (versions) => {
     const { home, store } = await fixture();
     store.addJob(job());
@@ -82,7 +87,7 @@ describe("private authority protocol", () => {
     const { home, store } = await fixture();
     const before = store.snapshot();
     for (const request of [{ op: "add_job", job: { ...job(), target: undefined } }, { op: "steal" }, { op: "start", fence: {} }]) {
-      const response = await raw(home, JSON.stringify({ protocolVersion: 2, schemaVersion: 1, requestId: "bad", buildId: "fixture", request }) + "\n");
+      const response = await raw(home, JSON.stringify({ protocolVersion: 3, schemaVersion: 1, requestId: "bad", buildId: "fixture", request }) + "\n");
       expect(response.error.code).toBe("INVALID_REQUEST");
       expect(store.snapshot()).toEqual(before);
     }
@@ -93,7 +98,7 @@ describe("private authority protocol", () => {
 
   it("accepts a valid frame fragmented across socket writes", async () => {
     const { home, store } = await fixture();
-    const frame = JSON.stringify({ requestId: "fragmented", protocolVersion: 2, schemaVersion: 1,
+    const frame = JSON.stringify({ requestId: "fragmented", protocolVersion: 3, schemaVersion: 1,
       buildId: "fixture", request: { op: "add_job", job: job() } }) + "\n";
     const response = await new Promise<any>((resolve, reject) => {
       const socket = createConnection(authorityPaths(home).socket);
@@ -158,7 +163,7 @@ describe("private authority protocol", () => {
         const request = JSON.parse(chunk.toString());
         if (kind === "empty") { socket.end(); return; }
         const response = { requestId: kind === "wrong-request" ? "other" : request.requestId,
-          protocolVersion: kind === "wrong-version" ? 99 : 2, schemaVersion: 1, ok: true, result: {} };
+          protocolVersion: kind === "wrong-version" ? 2 : 3, schemaVersion: 1, ok: true, result: {} };
         socket.end(kind === "malformed" ? "bad\n" : JSON.stringify(response) + "\n");
       });
     });

@@ -37,19 +37,22 @@ async function fixture() {
   function receiver(sessionId = "owner", cwd = "/workspace", busy = false) {
     let idle = !busy;
     const hooks = new Map<string, Function[]>();
-    const sendUserMessage = vi.fn((prompt: string) => {
-      for (const hook of hooks.get("before_agent_start") ?? []) void hook({ prompt }, ctx);
-    }), sendMessage = vi.fn(), notify = vi.fn(), setStatus = vi.fn();
+    const deliveredPrompt = vi.fn();
+    const sendMessage = vi.fn((message, options) => {
+      if (!options?.triggerTurn) return;
+      deliveredPrompt(message.content);
+      for (const hook of hooks.get("message_start") ?? []) void hook({ message: { ...message, role: "custom", content: "prefixed context\n" + message.content } }, ctx);
+    }), notify = vi.fn(), setStatus = vi.fn();
     const exec = vi.fn(async () => ({ code: 1, killed: false, stdout: "", stderr: "fixture failure" }));
     const tools = new Map<string, any>();
-    const pi = { registerTool: (tool: any) => tools.set(tool.name, tool), on: (event: string, handler: Function) => hooks.set(event, [...hooks.get(event) ?? [], handler]), sendUserMessage, sendMessage, exec } as unknown as ExtensionAPI;
+    const pi = { registerTool: (tool: any) => tools.set(tool.name, tool), on: (event: string, handler: Function) => hooks.set(event, [...hooks.get(event) ?? [], handler]), sendMessage, exec } as unknown as ExtensionAPI;
     const ctx = { cwd, hasUI: true, sessionManager: { getSessionId: () => sessionId }, isIdle: () => idle,
       hasPendingMessages: () => false, ui: { notify, setStatus } } as unknown as ExtensionContext;
     const instance = new OwnerReceiver(pi, client.control); instance.attach(); receivers.push(instance);
     const settle = async (aborted = false) => {
       for (const hook of hooks.get("agent_settled") ?? []) await hook({ aborted }, ctx);
     };
-    return { instance, ctx, hooks, tools, settle, sendUserMessage, sendMessage, notify, exec, setStatus, setIdle: (value: boolean) => { idle = value; } };
+    return { instance, ctx, hooks, tools, settle, deliveredPrompt, sendMessage, notify, exec, setStatus, setIdle: (value: boolean) => { idle = value; } };
   }
   return { home, dispatcher, client, create, receiver };
 }
@@ -67,12 +70,12 @@ describe("dispatcher clients and owner receiver", () => {
     }
     expect(f.dispatcher.store.snapshot().jobs[0]?.job).toMatchObject({ id: job.id, runCount: 1, terminated: "once", lastStatus: "ok" });
     expect(f.dispatcher.store.snapshot().runs[0]?.state).toBe("completed");
-    expect(foreign.sendUserMessage).not.toHaveBeenCalled(); expect(wrongCwd.sendUserMessage).not.toHaveBeenCalled();
-    if (action === "prompt" || action === "shell") expect(owner.sendUserMessage).toHaveBeenCalledOnce();
-    else expect(owner.sendUserMessage).not.toHaveBeenCalled();
+    expect(foreign.deliveredPrompt).not.toHaveBeenCalled(); expect(wrongCwd.deliveredPrompt).not.toHaveBeenCalled();
+    if (action === "prompt" || action === "shell") expect(owner.deliveredPrompt).toHaveBeenCalledOnce();
+    else expect(owner.deliveredPrompt).not.toHaveBeenCalled();
     if (action === "shell") {
       expect(owner.exec).toHaveBeenCalledWith(expect.any(String), ["-lc", "check"], expect.objectContaining({ cwd: "/workspace" }));
-      expect(owner.sendUserMessage).toHaveBeenCalledWith(expect.stringContaining("inspect failure"));
+      expect(owner.deliveredPrompt).toHaveBeenCalledWith(expect.stringContaining("inspect failure"));
       expect(f.dispatcher.store.snapshot().jobs[0]?.job.lastShell?.code).toBe(1);
     }
   });
@@ -83,11 +86,14 @@ describe("dispatcher clients and owner receiver", () => {
     const run = f.dispatcher.store.snapshot().runs[0]!;
     expect(run.state).toBe("started");
     await owner.instance.poll(owner.ctx);
-    expect(owner.sendUserMessage).toHaveBeenCalledOnce();
+    expect(owner.deliveredPrompt).toHaveBeenCalledOnce();
     const tool = owner.tools.get("schedule_outcome");
     const receipt = { version: 1, runId: run.runId, jobId: job.id, application: "blocked_before_scan", notification: "failed" };
     await expect(tool.execute("id", { ...receipt, runId: "stale" }, undefined, undefined, owner.ctx)).rejects.toThrow(/current scheduled run/);
+    await expect(tool.execute("id", receipt, undefined, undefined, f.receiver("foreign").ctx)).rejects.toThrow(/current scheduled run/);
     await tool.execute("id", receipt, undefined, undefined, owner.ctx);
+    for (const hook of owner.hooks.get("message_start") ?? []) await hook({ message: { role: "user", content: "human takeover" } }, owner.ctx);
+    await expect(tool.execute("id", receipt, undefined, undefined, owner.ctx)).rejects.toThrow(/current scheduled run/);
     await owner.settle();
     expect(f.dispatcher.store.snapshot().runs[0]).toMatchObject({ state: "completed", receipt });
     expect(f.dispatcher.store.snapshot().jobs[0]?.job.lastSuccessfulCompletionAt).toBeUndefined();
@@ -112,11 +118,11 @@ describe("dispatcher clients and owner receiver", () => {
     // Make the next slot overdue without enabling it: repeated polling must remain quiet.
     f.dispatcher.store.updateJob(job.id, (value) => { value.nextRunAt = at.toISOString(); });
     for (let i = 0; i < 12; i++) await owner.instance.poll(owner.ctx);
-    expect(owner.sendUserMessage).toHaveBeenCalledOnce();
+    expect(owner.deliveredPrompt).toHaveBeenCalledOnce();
     expect(f.dispatcher.store.snapshot().runs).toHaveLength(1);
     await f.client.setEnabled(job.id, "/workspace", true);
     await owner.instance.poll(owner.ctx);
-    expect(owner.sendUserMessage).toHaveBeenCalledTimes(2);
+    expect(owner.deliveredPrompt).toHaveBeenCalledTimes(2);
     await owner.settle();
   });
 
@@ -145,7 +151,7 @@ describe("dispatcher clients and owner receiver", () => {
     owner.exec.mockImplementation(async () => { await paused; return { code: 1, killed: false, stdout: "", stderr: "fixture" }; });
     const running = owner.instance.poll(owner.ctx);
     await vi.waitFor(() => expect(owner.exec).toHaveBeenCalledOnce());
-    for (const hook of owner.hooks.get("before_agent_start") ?? []) await hook({ prompt: "unrelated human request" }, owner.ctx);
+    for (const hook of owner.hooks.get("message_start") ?? []) await hook({ message: { role: "user", content: "unrelated human request" } }, owner.ctx);
     await owner.settle(true);
     release(); await running;
     const run = f.dispatcher.store.snapshot().runs[0]!;
@@ -175,7 +181,7 @@ describe("dispatcher clients and owner receiver", () => {
     await replacement.instance.poll(replacement.ctx);
     const resumed = f.receiver("owner"); await resumed.instance.poll(resumed.ctx);
     for (const receiver of [owner, replacement, resumed]) {
-      expect(receiver.sendUserMessage).not.toHaveBeenCalled();
+      expect(receiver.deliveredPrompt).not.toHaveBeenCalled();
       expect(receiver.sendMessage).not.toHaveBeenCalled();
     }
     expect(requests.mock.calls.filter(([request]) => request.op === "finish_delivery")).toHaveLength(0);
@@ -197,17 +203,16 @@ describe("dispatcher clients and owner receiver", () => {
       return response;
     });
     await owner.instance.poll(owner.ctx);
-    expect(owner.sendUserMessage).not.toHaveBeenCalled();
+    expect(owner.deliveredPrompt).not.toHaveBeenCalled();
     expect(f.dispatcher.store.snapshot().runs[0]?.state).toBe("interrupted");
     expect(f.dispatcher.store.snapshot().jobs[0]?.job.runCount).toBe(0);
     vi.restoreAllMocks(); owner.setIdle(true); await owner.instance.poll(owner.ctx);
-    expect(owner.sendUserMessage).toHaveBeenCalledOnce();
+    expect(owner.deliveredPrompt).toHaveBeenCalledOnce();
   });
 
   it.each(["read_only", "suggest", "mutate"] as const)("preserves %s privilege hooks for a dispatcher-delivered prompt", async (tier) => {
     const f = await fixture(); await f.create("prompt", tier); const owner = f.receiver();
     await owner.instance.poll(owner.ctx);
-    for (const hook of owner.hooks.get("before_agent_start") ?? []) await hook({}, owner.ctx);
     const result = await owner.hooks.get("tool_call")?.[0]?.({ toolName: "bash" }, owner.ctx);
     if (tier === "mutate") expect(result?.block).not.toBe(true);
     else expect(result).toMatchObject({ block: true });

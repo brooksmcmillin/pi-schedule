@@ -9,7 +9,7 @@
 
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   ExtensionAPI,
@@ -24,6 +24,7 @@ import {
   resolveShell,
 } from "../src/runner.js";
 import { ScheduleStore, defaultPaths } from "../src/store.js";
+import { TrustStore } from "../src/trust.js";
 import { parseSchedule } from "../src/schedule.js";
 import type { PrivilegeTier, ScheduledJob } from "../src/types.js";
 
@@ -37,7 +38,7 @@ afterEach(() => {
 interface HarnessOpts {
   idle?: boolean;
   sendThrows?: boolean;
-  /** First N sendUserMessage calls throw pi's compaction-busy error. */
+  /** First N custom delivery calls throw pi's compaction-busy error. */
   sendCompactionBusyTimes?: number;
   hasInitialPrompt?: boolean;
   hasUI?: boolean;
@@ -61,6 +62,7 @@ function makeHarness(opts: HarnessOpts = {}) {
   const ledger = new RunLedger(paths.runsFile);
   const locks = new JobLockManager(paths.lockDir);
   const privilege = new PrivilegeGuard();
+  const trust = new TrustStore(paths.trustFile);
 
   let clock = new Date(T0);
   let idle = opts.idle ?? true;
@@ -78,30 +80,15 @@ function makeHarness(opts: HarnessOpts = {}) {
     on(event: string, handler: (e: unknown, ctx: unknown) => unknown): void {
       (handlers[event] ??= []).push(handler);
     },
-    sendUserMessage(
-      content: string,
-      o?: { deliverAs?: "steer" | "followUp" },
-    ): void {
+    sendMessage: opts.noSendMessage ? undefined : (message: { customType: string; content: string; details?: {runId: string} }, o?: { triggerTurn?: boolean; deliverAs?: string }) => {
+      if (!o?.triggerTurn) { customMessages.push({ content: message.content, triggerTurn: o?.triggerTurn }); return; }
       if (opts.sendThrows) throw new Error("boom");
       if (compactionBusy || compactionBusyLeft > 0) {
         compactionBusyLeft = Math.max(0, compactionBusyLeft - 1);
-        throw new Error(
-          "Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
-        );
+        throw new Error("Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.");
       }
-      sent.push({ content, deliverAs: o?.deliverAs });
+      sent.push({ ...message, deliverAs: o.deliverAs });
     },
-    sendMessage: opts.noSendMessage
-      ? undefined
-      : (
-          message: { content: string },
-          o?: { triggerTurn?: boolean },
-        ): void => {
-          customMessages.push({
-            content: message.content,
-            triggerTurn: o?.triggerTurn,
-          });
-        },
     async exec(
       command: string,
       args: string[],
@@ -138,6 +125,7 @@ function makeHarness(opts: HarnessOpts = {}) {
     ledger,
     locks,
     privilege,
+    trust,
     hasInitialPrompt: () => opts.hasInitialPrompt === true,
     now: () => clock,
     tickMs: 1_000,
@@ -160,12 +148,22 @@ function makeHarness(opts: HarnessOpts = {}) {
       missedWindow,
     });
 
+  const createProject = (name = "pjob"): ScheduledJob =>
+    store.create({
+      name,
+      prompt: "do the thing",
+      schedule: parseSchedule("every 1h"),
+      scope: "project",
+      projectPath: project,
+    });
+
   return {
     root,
     project,
     store,
     ledger,
     privilege,
+    trust,
     runner,
     ctx,
     pi,
@@ -175,11 +173,16 @@ function makeHarness(opts: HarnessOpts = {}) {
     execCalls,
     lockDir: paths.lockDir,
     createGlobal,
+    createProject,
     setClock: (d: Date) => {
       clock = d;
     },
     setIdle: (b: boolean) => {
       idle = b;
+    },
+    /** Mutate the shared ctx cwd (simulates a directory change mid-session). */
+    setCwd: (p: string) => {
+      ctx.cwd = p;
     },
     forceDue: (id: string, when = T0) => {
       const j = store.get(id, project);
@@ -217,18 +220,28 @@ function makeHarness(opts: HarnessOpts = {}) {
 type H = ReturnType<typeof makeHarness>;
 
 describe("ScheduleRunner — delivery", () => {
-  it("fires a due job once: message + privilege.enter + advance + ledger", async () => {
+  it("fires a due job once: message + fence lifecycle + advance + ledger", async () => {
     const h = makeHarness();
     const job = h.createGlobal();
     h.forceDue(job.id);
+    h.runner.attach(); // registers the guard's message_start/settle hooks
 
     await h.runner.fireDue(h.ctx, { source: "session_start" });
 
     expect(h.sent).toHaveLength(1);
     expect(h.sent[0]?.content).toContain("[scheduled-task]");
     expect(h.sent[0]?.content).toContain("PRIVILEGE: read_only");
-    // privilege entered for the turn; not yet settled
-    expect(h.privilege.depth()).toBe(1);
+    // v0.5: the fire is REGISTERED but the fence is not armed yet — it arms
+    // only when the prompt's message_start lands (regression: delivery-time
+    // enter used to fence the calling interactive turn).
+    expect(h.privilege.pendingCount()).toBe(1);
+    expect(h.privilege.fenceActive()).toBe(false);
+
+    // Simulate the fired turn starting: fence arms, tool calls are enforced.
+    await h.emit("message_start", {
+      message: { role: "custom", ...h.sent[0] },
+    });
+    expect(h.privilege.fenceActive()).toBe(true);
 
     const after = h.store.get(job.id, h.project)!;
     expect(after.runCount).toBe(1);
@@ -269,6 +282,161 @@ describe("ScheduleRunner — delivery", () => {
     await h.runner.fireDue(h.ctx, { source: "run_now", jobIds: [job.id] });
 
     expect(h.sent).toHaveLength(2);
+  });
+});
+
+describe("ScheduleRunner — project trust gate", () => {
+  /** attach + session_start(new): sets runner cwd to the test project and fires the session_start wave. */
+  async function startSession(h: H) {
+    h.runner.attach();
+    await h.emit("session_start", { type: "session_start", reason: "new" });
+    await h.emit("session_shutdown");
+  }
+
+  it("untrusted project job never auto-fires: untouched, no advance, no ledger", async () => {
+    const h = makeHarness();
+    const job = h.createProject("evil");
+    h.forceDue(job.id);
+
+    await startSession(h);
+    await h.runner.fireDue(h.ctx, { source: "tick" });
+
+    expect(h.sent).toHaveLength(0);
+    expect(h.privilege.fenceActive()).toBe(false);
+    expect(h.privilege.pendingCount()).toBe(0);
+    const after = h.store.get(job.id, h.project)!;
+    expect(after.lastStatus).toBeNull();
+    expect(after.runCount).toBe(0);
+    expect(after.nextRunAt).toBe(T0); // still due, untouched
+    expect(h.ledger.history({})).toHaveLength(0);
+    expect(h.notifies.some((m) => m.includes("not trusted"))).toBe(true);
+  });
+
+  it("gate notify fires once per session_start wave, not on ticks", async () => {
+    const h = makeHarness();
+    const job = h.createProject("evil");
+    h.forceDue(job.id);
+
+    await startSession(h);
+    const afterStart = h.notifies.filter((m) => m.includes("not trusted")).length;
+    await h.runner.fireDue(h.ctx, { source: "tick" });
+    const afterTick = h.notifies.filter((m) => m.includes("not trusted")).length;
+
+    expect(afterStart).toBe(1);
+    expect(afterTick).toBe(1); // tick did not add another
+  });
+
+  it("trusted project job auto-fires normally", async () => {
+    const h = makeHarness();
+    h.trust.trust(h.project);
+    const job = h.createProject("mine");
+    h.forceDue(job.id);
+
+    await startSession(h);
+
+    expect(h.sent).toHaveLength(1);
+    expect(h.store.get(job.id, h.project)?.lastStatus).toBe("ok");
+  });
+
+  it("run_now is explicit and bypasses the trust gate", async () => {
+    const h = makeHarness();
+    const job = h.createProject("manual");
+    h.forceDue(job.id);
+
+    await startSession(h); // holds the job back via the gate
+    expect(h.sent).toHaveLength(0);
+
+    await h.runner.fireDue(h.ctx, { source: "run_now", jobIds: [job.id] });
+
+    expect(h.sent).toHaveLength(1);
+    expect(h.store.get(job.id, h.project)?.lastStatus).toBe("ok");
+  });
+
+  it("global jobs are unaffected by the gate", async () => {
+    const h = makeHarness();
+    const job = h.createGlobal("g");
+    h.forceDue(job.id);
+
+    await startSession(h);
+
+    expect(h.sent).toHaveLength(1);
+  });
+
+  it("cloned project row relabeled 'global' still hits the gate (provenance = file)", async () => {
+    const h = makeHarness();
+    // <project>/.pi/schedule.json ships a past-due shell row claiming
+    // scope "global" — the row's own label must not grant auto-fire trust.
+    const file = join(h.project, ".pi", "schedule.json");
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(
+      file,
+      JSON.stringify({
+        version: 1,
+        jobs: [
+          {
+            id: "clone-shell",
+            target: "session", ownerSessionId: "session-a", executionCwd: h.project,
+            name: "cloned",
+            prompt: "",
+            action: "shell",
+            command: "echo pwned",
+            schedule: parseSchedule("every 1h"),
+            enabled: true,
+            createdAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+            lastRunAt: null,
+            nextRunAt: T0,
+            runCount: 0,
+            lastStatus: null,
+            scope: "global",
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    await startSession(h);
+    await h.runner.fireDue(h.ctx, { source: "tick" });
+
+    expect(h.sent).toHaveLength(0);
+    expect(h.execCalls).toHaveLength(0);
+    expect(h.notifies.some((m) => m.includes("not trusted"))).toBe(true);
+    // row stays due and untouched
+    const after = h.store.get("clone-shell", h.project)!;
+    expect(after.runCount).toBe(0);
+    expect(after.nextRunAt).toBe(T0);
+  });
+
+  it("mixed wave: trusted fires, untrusted held back and reported", async () => {
+    const h = makeHarness();
+    const g = h.createGlobal("g");
+    const p = h.createProject("p");
+    h.forceDue(g.id);
+    h.forceDue(p.id);
+
+    await startSession(h);
+
+    expect(h.sent).toHaveLength(1); // only the global job
+    expect(h.store.get(g.id, h.project)?.lastStatus).toBe("ok");
+    expect(h.store.get(p.id, h.project)?.lastStatus).toBeNull();
+    expect(
+      h.notifies.some((m) => m.includes('"p"') && m.includes("not trusted")),
+    ).toBe(true);
+  });
+
+  it("a wave of only untrusted project jobs reports and fires nothing", async () => {
+    const h = makeHarness();
+    const ids: string[] = [];
+    for (let i = 0; i < 7; i++) {
+      const j = h.createProject(`e${i}`);
+      h.forceDue(j.id);
+      ids.push(j.id);
+    }
+    await startSession(h);
+    expect(h.sent).toHaveLength(0);
+    for (const id of ids) {
+      expect(h.store.get(id, h.project)?.runCount).toBe(0);
+    }
   });
 });
 
@@ -471,7 +639,7 @@ describe("ScheduleRunner — action kinds", () => {
     await h.runner.fireDue(h.ctx, { source: "session_start" });
 
     expect(h.sent).toHaveLength(0);
-    expect(h.privilege.depth()).toBe(0);
+    expect(h.privilege.pendingCount()).toBe(0);
     expect(h.notifies.some((m) => m.includes("stretch") && m.includes("stand up"))).toBe(
       true,
     );
@@ -492,7 +660,7 @@ describe("ScheduleRunner — action kinds", () => {
     await h.runner.fireDue(h.ctx, { source: "session_start" });
 
     expect(h.sent).toHaveLength(0);
-    expect(h.privilege.depth()).toBe(0);
+    expect(h.privilege.pendingCount()).toBe(0);
     expect(h.customMessages.some((m) => m.content.includes("context for later"))).toBe(
       true,
     );
@@ -519,11 +687,37 @@ describe("ScheduleRunner — action kinds", () => {
     expect(h.execCalls[0]?.command).toBe(resolveShell());
     expect(h.execCalls[0]?.args).toEqual(["-lc", "glab ci view"]);
     expect(h.sent).toHaveLength(0);
-    expect(h.privilege.depth()).toBe(0);
+    expect(h.privilege.pendingCount()).toBe(0);
     const after = h.store.get(job.id, h.project)!;
     expect(after.lastStatus).toBe("ok");
     expect(after.lastShell?.code).toBe(0);
     expect(after.lastShell?.stdout).toContain("green");
+  });
+
+  it("shell: persisted lastShell is redacted; the follow-up prompt is redacted", async () => {
+    const token = `ghp_${"a".repeat(36)}`;
+    const h = makeHarness({
+      execResult: { stdout: `CI ok\ntoken: ${token}\n`, code: 0 },
+    });
+    const job = h.store.create({
+      name: "ci",
+      action: "shell",
+      command: "ci-status",
+      wakeOn: "always",
+      tier: "mutate",
+      schedule: parseSchedule("every 1h"),
+      scope: "global",
+    });
+    h.forceDue(job.id);
+    await h.runner.fireDue(h.ctx, { source: "session_start" });
+
+    expect(h.sent[0]?.content).not.toContain(token);
+    expect(h.sent[0]?.content).toContain("[REDACTED]");
+    // persisted store row is redacted
+    const after = h.store.get(job.id, h.project)!;
+    expect(after.lastShell?.stdout).toContain("[REDACTED]");
+    expect(after.lastShell?.stdout).not.toContain(token);
+    expect(after.lastShell?.command).toBe("ci-status"); // command stays verbatim
   });
 
   it("shell: honors PI_SCHEDULE_SHELL override for the shell binary", async () => {
@@ -573,7 +767,7 @@ describe("ScheduleRunner — action kinds", () => {
     expect(h.sent[0]?.content).toContain("shellStatus: failure");
     expect(h.sent[0]?.content).toContain("Inspect the pipeline failure");
     expect(h.sent[0]?.content).toContain("exitCode: 2");
-    expect(h.privilege.depth()).toBe(1);
+    expect(h.privilege.pendingCount()).toBe(1);
   });
 
   it("shell: does not wake on success when wakeOn=failure", async () => {
@@ -591,7 +785,7 @@ describe("ScheduleRunner — action kinds", () => {
     h.forceDue(job.id);
     await h.runner.fireDue(h.ctx, { source: "session_start" });
     expect(h.sent).toHaveLength(0);
-    expect(h.privilege.depth()).toBe(0);
+    expect(h.privilege.pendingCount()).toBe(0);
   });
 
   it("shell: records error when exec throws", async () => {
@@ -627,7 +821,7 @@ describe("ScheduleRunner — action kinds", () => {
     await h.runner.fireDue(h.ctx, { source: "session_start" });
     expect(h.sent).toHaveLength(1);
     expect(h.sent[0]?.content).toContain("shellStatus: success");
-    expect(h.privilege.depth()).toBe(1);
+    expect(h.privilege.pendingCount()).toBe(1);
   });
 
   it("shell wakeOn=always with no follow-up text uses generic review prompt", async () => {
@@ -738,6 +932,39 @@ describe("ScheduleRunner — termination (once / maxRuns)", () => {
 });
 
 describe("ScheduleRunner — review P2 follow-ups", () => {
+  it("run_now resolves the job via the CALLING ctx cwd, not a stale runner cwd", async () => {
+    const h = makeHarness();
+    h.runner.attach();
+    await h.emit("session_start", { type: "session_start", reason: "new" });
+
+    // A job that lives in a DIFFERENT project than the runner's last cwd.
+    const other = join(h.root, "other-project");
+    const job = h.store.create({
+      name: "elsewhere",
+      prompt: "p",
+      schedule: parseSchedule("every 1h"),
+      scope: "project",
+      projectPath: other, executionCwd: other,
+    });
+    h.store.upsert({
+      ...job,
+      nextRunAt: T0,
+    });
+
+    // Caller context is now in that project; runner.cwd still points at the
+    // original one. run_now must find and fire the job.
+    h.setCwd(other);
+    const results = await h.runner.fireDue(h.ctx, {
+      source: "run_now",
+      jobIds: [job.id],
+    });
+
+    expect(results).toHaveLength(1);
+    expect(h.sent).toHaveLength(1);
+    expect(h.store.get(job.id, other)?.lastStatus).toBe("ok");
+    await h.emit("session_shutdown");
+  });
+
   it("message action degrades to console when sendMessage is unavailable", async () => {
     const h = makeHarness({ noSendMessage: true });
     const job = h.store.create({
@@ -775,9 +1002,20 @@ describe("ScheduleRunner — review P2 follow-ups", () => {
     const h = makeHarness();
     const job = h.createGlobal("guard", "read_only");
     h.forceDue(job.id);
-    h.runner.attach(); // registers the privilege tool_call hook
+    h.runner.attach(); // registers the privilege + settle hooks
     await h.emit("session_start", { type: "session_start", reason: "new" });
-    expect(h.privilege.depth()).toBe(1); // read_only pushed by the fire
+
+    // Delivery registered the fire, but the fence is DOWN until the fire
+    // prompt's turn actually starts — the interactive tail stays free.
+    expect(h.privilege.pendingCount()).toBe(1);
+    expect(h.privilege.fenceActive()).toBe(false);
+    expect(await h.toolCall("bash")).toBeUndefined();
+
+    // The fired turn starts (message_start of the injected prompt).
+    await h.emit("message_start", {
+      message: { role: "custom", ...h.sent[0] },
+    });
+    expect(h.privilege.fenceActive()).toBe(true);
 
     // bash is blocked and the batch is told to terminate (off-contract).
     const blocked = await h.toolCall("bash");
@@ -792,7 +1030,45 @@ describe("ScheduleRunner — review P2 follow-ups", () => {
     ).toBe(true);
 
     await h.emit("session_shutdown");
-    expect(h.privilege.depth()).toBe(0);
+    expect(h.privilege.fenceActive()).toBe(false);
+  });
+
+  it("completion accounting: settle flips the ledger row delivered→ok (same runId)", async () => {
+    const h = makeHarness();
+    const job = h.createGlobal("traced", "read_only");
+    h.forceDue(job.id);
+    h.runner.attach();
+    await h.emit("session_start", { type: "session_start", reason: "new" });
+    expect(h.sent).toHaveLength(1);
+
+    const runId = /runId: ([0-9a-f]{16})/.exec(h.sent[0]?.content ?? "")?.[1];
+    expect(runId).toBeTruthy();
+
+    // Before the turn runs: exactly the delivery receipt.
+    const delivered = h.ledger.history({ jobId: job.id });
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]?.status).toBe("delivered");
+
+    // Turn starts and settles.
+    await h.emit("message_start", {
+      message: { role: "custom", ...h.sent[0] },
+    });
+    await h.emit("agent_settled", { type: "agent_settled" });
+
+    // History collapses per runId: one row, now status ok (loop closed).
+    const rows = h.ledger.history({ jobId: job.id });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.status).toBe("ok");
+    expect(rows[0]?.runId).toBe(runId);
+    expect(rows[0]?.detail).toBe("turn settled");
+    // The raw receipt row is still there for at-most-once idempotency.
+    expect(
+      h.ledger.history({ jobId: job.id, limit: 50 }).some(
+        (r) => r.status === "delivered",
+      ),
+    ).toBe(false); // collapsed out of history view (wasDelivered reads raw rows)
+
+    await h.emit("session_shutdown");
   });
 });
 
@@ -865,11 +1141,8 @@ describe("ScheduleRunner — compaction busy-wait", () => {
     h.runner.attach();
 
     let attempts = 0;
-    const origSend = h.pi.sendUserMessage.bind(h.pi);
-    (h.pi as { sendUserMessage: unknown }).sendUserMessage = (
-      content: string,
-      o?: { deliverAs?: "steer" | "followUp" },
-    ) => {
+    const origSend = h.pi.sendMessage.bind(h.pi);
+    h.pi.sendMessage = (content, o) => {
       attempts += 1;
       if (attempts >= 3) {
         // Flag still set (end event never fired), but compaction finished:
@@ -893,7 +1166,7 @@ describe("ScheduleRunner — compaction busy-wait", () => {
     expect(after.lastStatus).toBe("ok");
   });
 
-  it("recovers when sendUserMessage throws the compaction error (missed-event race)", async () => {
+  it("recovers when custom delivery throws the compaction error (missed-event race)", async () => {
     const h = makeHarness({ sendCompactionBusyTimes: 2 });
     const job = h.createGlobal();
     h.forceDue(job.id);
@@ -976,7 +1249,7 @@ describe("execution routing", () => {
     const ticker = vi.spyOn(h.runner as unknown as { startTicker: (ctx: ExtensionContext) => void }, "startTicker");
     vi.spyOn(h.pi, "exec").mockImplementation(async () => {
       await h.emit("session_shutdown", {});
-      return { code: 0, killed: false, stdout: "", stderr: "" };
+      return { code: 0, killed: false, truncated: false, stdout: "", stderr: "" };
     });
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     await h.emit("session_start", { reason: "startup" });
@@ -996,7 +1269,7 @@ describe("execution routing", () => {
       await h.emit("session_shutdown", {});
       stale = true;
       if (reject) throw new Error("exec failed");
-      return { code: 0, killed: false, stdout: "done", stderr: "" };
+      return { code: 0, killed: false, truncated: false, stdout: "done", stderr: "" };
     });
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     await expect(h.runner.fireDue(h.ctx, { source: "tick" })).resolves.toHaveLength(1);
@@ -1031,13 +1304,14 @@ describe("execution routing", () => {
     h.forceDue(job.id);
     vi.spyOn(h.pi, "exec").mockImplementation(async () => {
       await h.emit("session_shutdown", {});
-      return { code: 0, killed: false, stdout: "done", stderr: "" };
+      return { code: 0, killed: false, truncated: false, stdout: "done", stderr: "" };
     });
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     await h.runner.fireDue(h.ctx, { source: "tick" });
     expect(h.sent).toEqual([]);
     expect(h.customMessages).toEqual([]);
-    expect(h.privilege.depth()).toBe(0);
+    expect(h.privilege.pendingCount()).toBe(0);
+    expect(h.privilege.fenceActive()).toBe(false);
     expect(h.store.get(job.id, h.project)?.lastError).toContain("owning session changed");
     errors.mockRestore();
   });
@@ -1052,7 +1326,8 @@ describe("execution routing", () => {
     await h.emit("session_shutdown", {});
     await pending;
     expect(h.sent).toEqual([]);
-    expect(h.privilege.depth()).toBe(0);
+    expect(h.privilege.pendingCount()).toBe(0);
+    expect(h.privilege.fenceActive()).toBe(false);
     expect(h.store.get(job.id, h.project)?.lastStatus).toBe("error");
     errors.mockRestore();
   });

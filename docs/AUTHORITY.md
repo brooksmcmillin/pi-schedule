@@ -55,19 +55,19 @@ transitions, not external systems: it cannot guarantee exactly-once Slack posts,
 GitHub merges or other effects. Crash recovery must reconcile external receipts
 before replay. Do not treat an elapsed timeout as authorization to duplicate work.
 
-## Unix-socket protocol v2
+## Unix-socket protocol v3
 
 `listenAuthority(store, home)` binds only the private `control.sock`; it does not
 scan due jobs, execute work or start a daemon. `AuthorityClient(home, buildId)`
 uses one newline-delimited JSON request/response per connection, with a 1 MiB
 frame limit and 5-second I/O timeout. Envelopes carry `requestId`,
-`protocolVersion: 2`, `schemaVersion: 1`, `buildId`, and `request`. Request IDs bind
+`protocolVersion: 3`, `schemaVersion: 1`, `buildId`, and `request`. Request IDs bind
 responses, not replay authorization. Client versions are checked before dispatch;
-incompatible clients get actionable upgrade/reload errors without mutations.
+incompatible clients get actionable upgrade/reload errors without mutations. Restart the dispatcher and reload receivers together before enabling v3 project auto-fire or relying on strict turn fences. Persisted v1/v2 execution history remains readable.
 
 The foundation listener supports `snapshot`, `add_job`, `claim`, `start`,
 `interrupt` and `acknowledge`. The production dispatcher rejects those low-level
-mutation operations; clients use `create_job`, `edit_job`, `update_prompt`, `run_now`, `scan`,
+mutation operations; clients use `create_job`, `trust_project`, `edit_job`, `update_prompt`, `run_now`, `scan`,
 `register_owner`, `receive`, `begin_delivery`, `defer_delivery`,
 `handoff_delivery`, `finish_delivery`, `reconcile_execution`, and `unregister_owner` (see `AuthorityRequest`). Every transition carries a full
 fence; claim build identity comes from the validated envelope. Responses carry

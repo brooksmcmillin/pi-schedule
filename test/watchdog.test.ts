@@ -22,6 +22,14 @@ const jobStatus = (minutes: number, j = job(), runs: AuthorityRun[] = []) => obs
 const receipt = { version: 1 as const, runId: "run", jobId: "job", application: "succeeded" as const, notification: "sent" as const };
 
 describe("watchdog detection", () => {
+  it.each(["session", "background"] as const)("distinguishes automatic %s trust waits from unresolved outcomes", (target) => {
+    const project = job({ target, scope: "project", projectPath: "/workspace" });
+    expect(jobStatus(15, project)).toMatchObject({ status: "waiting_for_project_trust", incident: false });
+    expect(jobStatus(15, { ...project, manualRequested: true }).status).not.toBe("waiting_for_project_trust");
+    expect(inspectWatchdog(snapshot(project), { checkedAt: at }, clock(15), {}, () => true)[1]?.status).not.toBe("waiting_for_project_trust");
+    expect(jobStatus(15, project, [run({ state: "failed" })]).incident).toBe(true);
+    expect(jobStatus(15, project, [run()]).incident).toBe(true);
+  });
   it("uses strict 2m health/start and 12m slot deadlines", () => {
     expect(inspectWatchdog(snapshot(), { checkedAt: at }, clock(2))[0]?.incident).toBe(false);
     expect(inspectWatchdog(snapshot(), { checkedAt: at }, clock(2.01))[0]?.incident).toBe(true);

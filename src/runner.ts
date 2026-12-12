@@ -34,20 +34,31 @@ import {
   decideDue,
   idempotencyKeyFor,
 } from "./policy.js";
-import { PrivilegeGuard } from "./privilege.js";
+import { PrivilegeGuard, SCHEDULE_DELIVERY_MESSAGE, type SettledFire } from "./privilege.js";
 import {
   buildFirePrompt,
   buildShellFollowUpPrompt,
   notifyLabel,
 } from "./prompt.js";
+import { redactSecrets } from "./redact.js";
 import { StoreError, type ScheduleStore } from "./store.js";
 import { routingError } from "./routing.js";
+import { TrustStore } from "./trust.js";
 import type {
+  FireCompletionMeta,
   FireSource,
   JobAction,
   ScheduledJob,
   ShellRunResult,
 } from "./types.js";
+
+interface DeliveryOptions {
+  runId: string;
+  source: FireSource;
+  forced: boolean;
+  deliverAs?: "followUp" | "steer";
+  completion?: FireCompletionMeta;
+}
 
 /** How often the in-session ticker checks for due jobs. */
 export const TICK_MS = 30_000;
@@ -114,6 +125,8 @@ export interface RunnerOptions {
   ledger?: RunLedger;
   locks?: JobLockManager;
   privilege?: PrivilegeGuard;
+  /** Project trust registry gating auto-fire of project-scope jobs. */
+  trust?: TrustStore;
   hasInitialPrompt?: () => boolean;
   now?: () => Date;
   tickMs?: number;
@@ -152,6 +165,7 @@ export class ScheduleRunner {
   private readonly ledger: RunLedger;
   private readonly locks: JobLockManager;
   private readonly privilege: PrivilegeGuard;
+  private readonly trust: TrustStore;
 
   constructor(private readonly opts: RunnerOptions) {
     this.hasInitialPrompt = opts.hasInitialPrompt;
@@ -165,20 +179,22 @@ export class ScheduleRunner {
     this.ledger = opts.ledger ?? new RunLedger(paths.runsFile);
     this.locks = opts.locks ?? new JobLockManager(paths.lockDir);
     this.privilege = opts.privilege ?? new PrivilegeGuard();
+    this.trust = opts.trust ?? new TrustStore(paths.trustFile);
   }
 
   /** Delivery only: authority claims/timing remain exclusively in the dispatcher. */
   async executeClaimed(ctx: ExtensionContext, job: ScheduledJob, runId: string,
     source: FireSource, forced: boolean, assertCurrent: () => void) {
-    const result = await this.deliver(ctx, job, { runId, source, forced }, assertCurrent);
-    if (result.wokeAgent) this.privilege.enter(job.tier ?? DEFAULT_TIER);
-    return result;
+    return this.deliver(ctx, job, { runId, source, forced }, assertCurrent);
   }
 
   /** Bind session lifecycle + privilege hooks. Call once from extension factory. */
   attach(): void {
     const { pi } = this.opts;
     this.privilege.attach(pi);
+    // Completion accounting: when a fired agent turn's run settles, append a
+    // ledger row so history closes the loop delivered → ok.
+    this.privilege.onFireSettled = (fire) => this.recordFireCompletion(fire);
 
     pi.on("session_start", async (event, ctx) => {
       const epoch = ++this.sessionEpoch;
@@ -239,6 +255,46 @@ export class ScheduleRunner {
     return this.runWave(ctx, meta);
   }
 
+  /** True while a scheduled delivery is the active agent turn (privilege fence armed). */
+  scheduledTurnActive(): boolean {
+    return this.privilege.fenceActive();
+  }
+
+  /** Append the completion ledger row for a settled fire (best-effort, never throws). */
+  private recordFireCompletion(fire: SettledFire): void {
+    const meta = fire.meta;
+    if (!meta) return;
+    this.recordBestEffort({
+      runId: fire.runId,
+      jobId: meta.jobId,
+      jobName: meta.jobName,
+      scope: meta.scope,
+      projectPath: meta.projectPath,
+      idempotencyKey: meta.idempotencyKey,
+      source: meta.source,
+      status: "ok",
+      startedAt: meta.firedAt,
+      endedAt: this.now().toISOString(),
+      detail: "turn settled",
+      tier: meta.tier,
+      missedWindow: meta.missedWindow,
+      action: meta.action,
+    });
+  }
+
+  /**
+   * Is this job eligible for automatic fire under the project trust gate?
+   * Global jobs always are; project jobs need a trusted project root.
+   */
+  private eligibleForAutoFire(
+    job: ScheduledJob,
+    ctx: ExtensionContext,
+  ): boolean {
+    if (job.scope !== "project") return true;
+    const root = job.projectPath ?? ctx.cwd ?? this.cwd;
+    return this.trust.isTrusted(root);
+  }
+
   private async runWave(
     ctx: ExtensionContext,
     meta: { source: FireSource; jobIds?: string[] },
@@ -253,18 +309,42 @@ export class ScheduleRunner {
       let candidates: ScheduledJob[];
 
       if (meta.jobIds && meta.jobIds.length > 0) {
+        // Resolve against the CALLING context's cwd (run_now comes from the
+        // tool ctx; this.cwd may lag after a mid-session directory change).
+        const lookupCwd = ctx.cwd ?? this.cwd;
         candidates = meta.jobIds
-          .map((id) => this.opts.store.get(id, this.cwd))
+          .map((id) => this.opts.store.get(id, lookupCwd))
           .filter((j): j is ScheduledJob => Boolean(j));
       } else {
         if (meta.source === "tick" && !ctx.isIdle()) {
           return [];
         }
-        candidates = this.opts.store.dueJobs(this.cwd, now);
+        candidates = this.opts.store.dueJobs(ctx.cwd ?? this.cwd, now);
       }
 
       candidates = candidates.filter((job) => !this.routeError(job, ctx));
       if (candidates.length === 0) return [];
+
+      // Trust gate (P1): auto waves never fire project-scope jobs from an
+      // untrusted project root — a cloned .pi/schedule.json can carry
+      // shell/mutate rows (arbitrary code execution). Gated jobs stay due
+      // (untouched, no ledger spam); run_now is explicit and bypasses.
+      let gated: ScheduledJob[] = [];
+      if (meta.source !== "run_now") {
+        const allowed = candidates.filter((j) =>
+          this.eligibleForAutoFire(j, ctx),
+        );
+        gated = candidates.filter(
+          (j) => !this.eligibleForAutoFire(j, ctx),
+        );
+        candidates = allowed;
+        if (candidates.length === 0) {
+          if (meta.source === "session_start" && gated.length > 0) {
+            this.notifyTrustGate(ctx, gated);
+          }
+          return [];
+        }
+      }
 
       const maxFires =
         meta.source === "session_start"
@@ -291,6 +371,10 @@ export class ScheduleRunner {
             attempts += 1;
           }
         }
+      }
+
+      if (meta.source === "session_start" && gated.length > 0) {
+        this.notifyTrustGate(ctx, gated);
       }
 
       return updated;
@@ -331,6 +415,22 @@ export class ScheduleRunner {
     else console.error(msg);
   }
 
+  /** Info-level notify (UI or console) — no cooldown; used once per wave. */
+  private notifyInfo(ctx: ExtensionContext, msg: string): void {
+    if (ctx.hasUI) ctx.ui.notify(msg, "info");
+    else console.log(msg);
+  }
+
+  /** Tell the user project jobs were held back by the trust gate (once per session_start wave). */
+  private notifyTrustGate(ctx: ExtensionContext, gated: ScheduledJob[]): void {
+    const names = gated.map((j) => `"${j.name}" (${j.id})`).join(", ");
+    this.notifyInfo(
+      ctx,
+      `[pi-schedule] held back ${gated.length} project job(s) — this project is not trusted: ${names}. ` +
+        `Inspect .pi/schedule.json (untrusted files can carry shell jobs), then allow auto-fire with: schedule action=trust`,
+    );
+  }
+
   private alreadyDelivered(job: ScheduledJob, key: string): boolean {
     // Durable primary: store row survives ledger window eviction.
     if (job.lastIdempotencyKey === key && job.lastStatus === "ok") return true;
@@ -341,21 +441,6 @@ export class ScheduleRunner {
     args: Parameters<typeof buildRun>[0],
   ): void {
     this.ledger.append(buildRun(args));
-  }
-
-  /** One submission attempt — the original synchronous send. */
-  private sendNow(
-    body: string,
-    ctx: ExtensionContext,
-    deliverAs?: "followUp" | "steer",
-  ): void {
-    if (deliverAs || !ctx.isIdle()) {
-      this.opts.pi.sendUserMessage(body, {
-        deliverAs: deliverAs ?? "followUp",
-      });
-    } else {
-      this.opts.pi.sendUserMessage(body);
-    }
   }
 
   /** Bounded sleep used by the compaction wait loop. */
@@ -385,18 +470,23 @@ export class ScheduleRunner {
   private async sendAgentMessage(
     body: string,
     ctx: ExtensionContext,
-    deliverAs?: "followUp" | "steer",
-    assertCurrent?: () => void,
+    opts: DeliveryOptions,
+    job: ScheduledJob,
+    assertCurrent: () => void,
   ): Promise<void> {
     const deadline = Date.now() + this.compactionWaitMs;
 
     for (;;) {
       try {
-        assertCurrent?.();
-        this.sendNow(body, ctx, deliverAs);
+        assertCurrent();
+        this.privilege.register(opts.runId, job.tier ?? DEFAULT_TIER, opts.completion);
+        this.opts.pi.sendMessage({
+          customType: SCHEDULE_DELIVERY_MESSAGE, content: body, display: true, details: { runId: opts.runId },
+        }, { triggerTurn: true, deliverAs: opts.deliverAs ?? (ctx.isIdle() ? undefined : "followUp") });
         this.compacting = false; // flag can go stale (cancelled compaction)
         return;
       } catch (err) {
+        this.privilege.cancelPending(opts.runId);
         if (!isCompactionBusyError(err)) throw err;
         if (Date.now() >= deadline) throw err;
 
@@ -417,12 +507,7 @@ export class ScheduleRunner {
   private async deliver(
     ctx: ExtensionContext,
     job: ScheduledJob,
-    opts: {
-      runId: string;
-      source: FireSource;
-      forced: boolean;
-      deliverAs?: "followUp" | "steer";
-    },
+    opts: DeliveryOptions,
     assertCurrent: () => void,
   ): Promise<ExecutionResult & { wokeAgent: boolean; lastShell?: ShellRunResult }> {
     assertCurrent();
@@ -481,19 +566,14 @@ export class ScheduleRunner {
       const result = await this.opts.runPrompt(body, job, opts.runId);
       return { ...(typeof result === "string" ? { detail: result } : result), wokeAgent: false };
     }
-    await this.sendAgentMessage(body, ctx, opts.deliverAs, assertCurrent);
+    await this.sendAgentMessage(body, ctx, opts, job, assertCurrent);
     return { detail: "prompt", wokeAgent: true };
   }
 
   private async deliverShell(
     ctx: ExtensionContext,
     job: ScheduledJob,
-    opts: {
-      runId: string;
-      source: FireSource;
-      forced: boolean;
-      deliverAs?: "followUp" | "steer";
-    },
+    opts: DeliveryOptions,
     assertCurrent: () => void,
   ): Promise<ExecutionResult & { wokeAgent: boolean; lastShell?: ShellRunResult }> {
     const command = job.command?.trim();
@@ -528,12 +608,22 @@ export class ScheduleRunner {
     };
 
     assertCurrent();
+    // Persisted/transcript copy: redact credential-shaped output before it
+    // lands in schedules.json or the session transcript (both outlive the
+    // turn and are readable by any agent/user with file access). Command
+    // stays verbatim — it must re-run.
+    const persistedShell: ShellRunResult = {
+      ...lastShell,
+      stdout: redactSecrets(lastShell.stdout),
+      stderr: redactSecrets(lastShell.stderr),
+    };
+
     this.opts.pi.sendMessage?.(
       {
         customType: "pi-schedule",
         content: `Shell "${job.name}" exit ${lastShell.code}${lastShell.killed ? " (killed)" : ""}: ${command}`,
         display: true,
-        details: { jobId: job.id, action: "shell", runId: opts.runId, result: lastShell },
+        details: { jobId: job.id, action: "shell", runId: opts.runId, result: persistedShell },
       },
       { triggerTurn: false },
     );
@@ -548,7 +638,7 @@ export class ScheduleRunner {
           runId: opts.runId,
           source: opts.source,
           forced: opts.forced,
-          result: lastShell,
+          result: persistedShell,
           instruction,
         });
         if (this.opts.background) {
@@ -556,14 +646,14 @@ export class ScheduleRunner {
           const result = await this.opts.runPrompt(body, job, opts.runId);
           backgroundResult = typeof result === "string" ? { detail: result } : result;
         } else {
-          await this.sendAgentMessage(body, ctx, opts.deliverAs, assertCurrent);
+          await this.sendAgentMessage(body, ctx, opts, job, assertCurrent);
           wokeAgent = true;
         }
       }
     }
 
     const detail = `shell exit=${lastShell.code}${lastShell.killed ? " killed" : ""}${wokeAgent ? " woke" : ""}${backgroundResult.detail ? ` ${backgroundResult.detail}` : ""}`;
-    return { ...backgroundResult, detail, wokeAgent, lastShell };
+    return { ...backgroundResult, detail, wokeAgent, lastShell: persistedShell };
   }
 
   private async processOne(
@@ -692,13 +782,20 @@ export class ScheduleRunner {
         source: opts.source,
         forced: opts.forced,
         deliverAs: opts.deliverAs,
+        completion: {
+          jobId: fresh.id,
+          jobName: fresh.name,
+          scope: fresh.scope,
+          projectPath: fresh.projectPath,
+          idempotencyKey: opts.forced ? key : freshKey,
+          source: opts.source,
+          tier: fresh.tier ?? tier,
+          missedWindow: fresh.missedWindow ?? missedWindow,
+          action: freshAction,
+          firedAt: this.now().toISOString(),
+        },
       }, assertCurrent);
       assertCurrent();
-
-      // Structural tier enforcement only when an agent turn was started.
-      if (delivery.wokeAgent) {
-        this.privilege.enter(fresh.tier ?? tier);
-      }
 
       // Advance store FIRST (durable). Ledger is best-effort and must not
       // prevent nextRunAt advancement if runs.jsonl is unwritable.

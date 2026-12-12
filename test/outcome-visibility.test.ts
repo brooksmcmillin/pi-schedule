@@ -29,6 +29,7 @@ describe("visible terminating owner outcomes", () => {
     const loader = new DefaultResourceLoader({ cwd: home, agentDir: join(home, "agent"), settingsManager: settings,
       noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
       extensionFactories: [(pi) => {
+        pi.on("input", () => ({ action: "handled" })); // User-input interception must not consume typed scheduler deliveries.
         receiver = new OwnerReceiver(pi, new SchedulerClient(home).control, 60000);
         receiver.attach();
         pi.on("session_start", (_event, context) => { ctx = context; });
@@ -69,6 +70,7 @@ describe("visible terminating owner outcomes", () => {
       await receiver!.poll(ctx!);
       await vi.waitFor(() => expect(dispatcher.store.snapshot().runs[0]?.state).toBe("completed"));
       expect(stream).toHaveBeenCalledOnce();
+      expect(session.messages).toContainEqual(expect.objectContaining({ role: "custom", customType: "pi-schedule-delivery", details: { runId: dispatcher.store.snapshot().runs[0]!.runId } }));
       const result = session.messages.find((message) => message.role === "toolResult");
       expect(result).toMatchObject({ toolName: "schedule_outcome", isError: false });
       const persisted = SessionManager.open(manager.getSessionFile()!).buildSessionContext().messages;
@@ -113,7 +115,12 @@ describe("visible terminating owner outcomes", () => {
     vi.stubEnv("PI_SCHEDULE_RECEIPT_PATH", path);
     let tool: any;
     try {
-      workerGuard({ registerTool: (value: unknown) => { tool = value; }, on: () => {} } as never);
+      const hooks = new Map<string, Function[]>();
+      workerGuard({ registerTool: (value: unknown) => { tool = value; }, on: (name: string, fn: Function) => hooks.set(name, [...hooks.get(name) ?? [], fn]) } as never);
+      const receipt = { version: 1, runId: "run", jobId: "job", application: "partial", notification: "failed" };
+      await expect(tool.execute("id", receipt, undefined, undefined, {})).rejects.toThrow(/scheduled run/);
+      for (const fn of hooks.get("before_agent_start") ?? []) await fn();
+      await expect(tool.execute("id", { ...receipt, jobId: "other" }, undefined, undefined, {})).rejects.toThrow(/scheduled run/);
       const result = await tool.execute("id", { version: 1, runId: "run", jobId: "job", application: "partial", notification: "failed",
         handoff: { summary: "PRIVATE REPORT", blocker: "PRIVATE BLOCKER", nextAction: "PRIVATE ACTION" } }, undefined, undefined, {});
       expect(result.terminate).toBe(true);

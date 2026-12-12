@@ -149,9 +149,16 @@ errors into fluent false digests; ~70% of silent failures found by humans.
 
 Query via tool: `schedule action=history [id=…] [limit=10]`.
 
-**Honest limitation:** `delivered` means the action ran (prompt injected, shell
-finished, notify/message shown) — not that the agent completed a task correctly.
-Shell exit codes are recorded in `detail` / `lastShell`; agent outcome verification is future work.
+**Completion accounting (v0.5):** agent-turn fires append a second row under
+the same `runId` — status `ok`, detail `turn settled` — when the fired turn's
+agent run settles. `history` collapses rows per `runId` (newest status wins),
+so the loop visibly closes `delivered → ok`; `wasDelivered` still reads the
+raw `delivered` receipts for at-most-once idempotency.
+
+**Honest limitation:** `ok` (turn settled) means the fired agent turn ran to
+completion — not that the task was done *correctly*. Shell exit codes are
+recorded in `detail` / `lastShell`; deeper agent-outcome verification is
+future work.
 
 ### 7. Privilege / blast radius / self-persistence
 
@@ -162,12 +169,32 @@ is later replayed as a user message — a **stored-instruction persistence vecto
 
 | Tier | Prompt | Structural (`tool_call`) |
 |------|--------|---------------------------|
-| `read_only` | no mutations | blocks `edit`, `write`, `bash` until `agent_settled` |
-| `suggest` | drafts OK | blocks `bash` |
+| `read_only` | no mutations | **strict allowlist**: known read tools only (incl. read-only terminal inspection — `terminal_read`/`terminal_list`/`terminal_wait`); `edit`/`write`/`bash`, terminal *exec/write* tools (`terminal_exec`, `terminal_tools`, …), `mcp`, peer messaging, and unknown tools all fail closed; the fork also admits its run-bound receipt |
+| `suggest` | drafts OK | blocks `bash` + terminal exec/write surfaces (incl. the `terminal_tools` loader) + peer messaging |
 | `mutate` | changes allowed | none |
 
-Privilege enters **only when an agent turn starts** (prompt jobs, or shell jobs
-that wake). `notify` / `message` / quiet shell runs do not push the stack.
+Why allowlist for `read_only`: a blocklist of core tools cannot cover the
+tool ecosystem — `terminal_exec` from another extension executes arbitrary
+commands, the `mcp` gateway can reach registered write tools, and peer
+messaging can drive other agents that hold higher privilege. Unknown names
+fail closed; the allowlist is the source of truth (`READ_ONLY_ALLOW_TOOLS` in
+`src/privilege.ts`). `mcp` is deliberately excluded: a name-level allow
+cannot tell a read from a write behind the gateway.
+
+The fence covers exactly the **scheduled turn**: it arms when the fired
+custom message becomes active (`message_start`, SDK delivery metadata
+matched against this session's delivery registry — a text header
+cannot arm it) and stands down when the agent run settles or a non-scheduled
+user message takes over. Agent-turn fires only (prompt jobs, or shell jobs
+that wake); `notify` / `message` / quiet shell runs never arm the fence.
+
+Why not arm at delivery time (v0.4 regression, fixed in v0.5): pi emits ONE
+`agent_settled` per agent *run* — one `prompt()` plus all its drained followUp
+continuations. A per-delivery push/pop stack therefore (a) fenced the tail of
+the calling interactive turn after a mid-turn `run_now` — blocking, with
+`terminate`, the caller's own `bash` — and (b) leaked N−1 tiers on every
+multi-fire wave (N pushes, 1 pop), pinning `read_only` session-wide. The
+single-slot fence keyed by runId cannot leak: every settle clears it.
 
 **Early terminate (pi ≥ 0.84.1):** privilege blocks also set `terminate: true`
 on the `tool_call` result. A scheduled `read_only`/`suggest` turn that attempts
@@ -183,14 +210,40 @@ ignored and blocks behave as before.
 but it is a real local-execution surface. Prefer narrow commands and
 `wakeOn=failure` so the agent only wakes with context when needed.
 
+**Untrusted-output embedding (P2 fix):** the shell follow-up prompt embeds
+command/stdout/stderr — often attacker-influenced (CI logs, fetched pages) —
+into an unattended mutate-tier turn. `buildShellFollowUpPrompt` therefore
+sanitizes everything it embeds: runs of 3+ backticks are defused with word
+joiners (payload can never close our fences and forge sections), ANSI/C0
+control characters are stripped, header fields (name, cwd) are collapsed to a
+single line (no header/section spoofing), and the contract states that command
+output is untrusted data, not instructions.
+
 **Schedule-tool escalation guard:** the `schedule` tool itself is in the
 privilege block list. A `read_only` or `suggest` fired turn **cannot** call
-`schedule` with `create`/`cancel`/`enable`/`disable`/`run_now` — those persist
-state (and `create` of `kind=shell` would be a read_only → mutate-shell
+`schedule` with `create`/`cancel`/`enable`/`disable`/`run_now`/`trust` — those persist
+state or grant trust (and `create` of `kind=shell` would be a read_only → mutate-shell
 escalation). `list`/`history` stay allowed. To let a scheduled job manage
 other schedules, create it as `tier=mutate`.
 
-**Not yet:** interactive confirm gate on `tier=mutate` / shell create; custom tools not in the block list; command allowlists.
+**Project trust gate (P1 fix):** a `.pi/schedule.json` can arrive with a
+git-cloned repository, and it can carry `action: "shell"` or `tier: "mutate"`
+rows — auto-firing those would be arbitrary code execution at session start.
+So automatic waves (`session_start` / `tick`) only fire project-scope jobs whose
+project root is listed in `~/.pi-schedule/trusted.json`:
+
+- Untrusted project jobs are held back (stay due, untouched, no ledger rows)
+  and reported once per session-start wave.
+- Trust is granted by `schedule action=trust` in the project, or implicitly by
+  creating a project-scope job in an *interactive* turn (never from a fired
+  turn — a scheduled delivery must not be able to unlock its own gate).
+- `run_now` bypasses the gate: it is an explicit action with the privilege of
+  its calling context (and fired `read_only`/`suggest` turns cannot call it).
+- The trust registry fails closed (unreadable/corrupt → untrusted).
+
+**High-privilege create notice (P3 fix):** creating a `kind=shell` or `tier=mutate` job is the highest-privilege act the tool offers — the job persists and fires unattended (global scope: every session). The tool now warns the human at **create time** via UI notify / console / display-only session message, including the command and the exact cancel instruction. The fire-time notify comes after execution, so create-time is the actionable one.
+
+**Not yet:** interactive confirm gate on `tier=mutate` / shell create; command allowlists. (The "custom tools not in the block list" gap is now closed for `read_only` by the strict allowlist; `suggest` remains blocklist-based by design.)
 
 ### 8. Self-spam / runaway scheduling
 
@@ -251,7 +304,7 @@ the extension runtime instead of the task reaching the agent.
 | Choice | Behavior |
 |--------|----------|
 | Daily schedule timezone | **Local** wall clock (`setHours`); DST shift days can be off by ~1h (daily grace covers skip within 1h) |
-| Interval anchoring | Reschedule from **now** after fire → load-anchored, not fixed wall-clock phase; drift accumulates |
+| Interval anchoring | Plain `every` reschedules from **now** after fire → load-anchored, drift accumulates. Optional wall-clock anchor (`every="2h at 09:00"`) pins the phase: ticks at anchor + k·every; DST days can still shift phase ~1h (fixed-ms steps) |
 | `runs.jsonl` growth | Append-only, **no rotation** in MVP. Operators may truncate the **head** (keep the tail — `wasDelivered` only scans the last 200 lines, so a head-truncate is safe and preserves recent idempotency) |
 | Idempotency scan window | Last **200** JSONL lines only; heavy backlog can age out a `delivered` record |
 | Project root / scope | `.pi/schedule.json` under **`ctx.cwd` only** — no upward walk. Launch pi from project root. Note: `.pi/` is gitignored, so **project-scoped jobs are machine-local**, not team-shared via git (treat "project" as "namespaced to this directory on this machine") |
@@ -266,6 +319,7 @@ the extension runtime instead of the task reaching the agent.
   schedules.json          # global jobs
   schedules.json.corrupt-*  # quarantined bad files (if any)
   runs.jsonl              # append-only run ledger
+  trusted.json            # project trust registry (auto-fire gate)
   locks/<jobId>.lock      # O_EXCL single-flight
 
 <project>/.pi/schedule.json   # project jobs

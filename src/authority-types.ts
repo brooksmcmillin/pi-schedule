@@ -5,7 +5,7 @@ import type { ScheduledJob } from "./types.js";
 import { applicationReceiptSchema, boundReceipt, type ApplicationReceipt, type ExecutionResult } from "./outcome.js";
 
 export const AUTHORITY_SCHEMA_VERSION = 1;
-export const AUTHORITY_PROTOCOL_VERSION = 2;
+export const AUTHORITY_PROTOCOL_VERSION = 3;
 
 export class AuthorityError extends Error {
   constructor(public readonly code: string, message: string) {
@@ -81,7 +81,7 @@ export const authorityJobSchema = Type.Object({
   successPrompt: optionalText, failurePrompt: optionalText,
   timeoutMs: Type.Optional(positive), maxRuns: Type.Optional(positive),
   schedule: Type.Union([
-    Type.Object({ type: Type.Literal("interval"), everyMs: positive, every: text }, { additionalProperties: false }),
+    Type.Object({ type: Type.Literal("interval"), everyMs: positive, every: text, anchor: Type.Optional(Type.Object({ hour: Type.Integer({ minimum: 0, maximum: 23 }), minute: Type.Integer({ minimum: 0, maximum: 59 }), at: text }, { additionalProperties: false })) }, { additionalProperties: false }),
     Type.Object({ type: Type.Literal("daily"), hour: Type.Integer({ minimum: 0, maximum: 23 }), minute: Type.Integer({ minimum: 0, maximum: 59 }), at: text }, { additionalProperties: false }),
     Type.Object({ type: Type.Literal("once"), delayMs: positive, delay: text }, { additionalProperties: false }),
   ]),
@@ -104,7 +104,7 @@ export const fenceSchema = Type.Object({
 const runSchema = Type.Object({
   ...fenceSchema.properties,
   state: Type.Union([Type.Literal("claimed"), Type.Literal("started"), Type.Literal("completed"), Type.Literal("failed"), Type.Literal("interrupted")]),
-  claimedAt: iso, updatedAt: iso, protocolVersion: Type.Union([Type.Literal(1), Type.Literal(AUTHORITY_PROTOCOL_VERSION)]), buildId: text,
+  claimedAt: iso, updatedAt: iso, protocolVersion: Type.Union([Type.Literal(1), Type.Literal(2), Type.Literal(AUTHORITY_PROTOCOL_VERSION)]), buildId: text,
   detail: optionalText,
   bootIdentity: Type.Optional(Type.String({ pattern: "^[a-f0-9]{64}:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$" })),
   recoveredAfterReboot: Type.Optional(Type.Union([Type.Literal("interrupted"), Type.Literal("worker_error")])),

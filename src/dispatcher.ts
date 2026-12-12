@@ -15,10 +15,12 @@ import { AuthorityError, isAuthorityTimestamp, requireText, type AuthorityJob, t
 import { CreateRateLimiter, decideDue, idempotencyKeyFor, LIMITS, nextAfter } from "./policy.js";
 import { ScheduleRunner, TICK_MS } from "./runner.js";
 import { routingError } from "./routing.js";
-import { ScheduleStore, newJobId } from "./store.js";
+import { ScheduleStore, defaultPaths, newJobId } from "./store.js";
 import { computeNextRunAt } from "./schedule.js";
 import { createPromptExecutor, readPromptReceipt, runProcess, workerRecordedError } from "./worker.js";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+
+import { TrustStore } from "./trust.js";
 
 export interface OwnerConnection { sessionId: string; cwd: string; generation: string }
 export interface Delivery { job: AuthorityJob; fence: RunFence; forced: boolean }
@@ -32,6 +34,9 @@ export interface DispatcherOptions {
   execute?: (delivery: Delivery) => Promise<DeliveryResult>;
 }
 
+function checkPayloadLength(field: string, value: string | undefined, max: number): void {
+  if (value !== undefined && value.length > max) throw new AuthorityError("INVALID_REQUEST", `${field} exceeds ${max} characters`);
+}
 const active = (run: AuthorityRun) => run.state === "claimed" || run.state === "started";
 const visible = (job: AuthorityJob, cwd: string) => !job.cancelled && (job.scope === "global" || job.projectPath === cwd);
 const ownerKey = (owner: Pick<OwnerConnection, "sessionId" | "cwd">) => JSON.stringify([owner.sessionId, owner.cwd]);
@@ -56,6 +61,7 @@ function linuxBootIdentity(): string | undefined {
 export class Dispatcher {
   readonly store: AuthorityStore;
   private readonly home: string;
+  private readonly trust: TrustStore;
   private readonly now: () => Date;
   private readonly id = randomUUID();
   private readonly bootIdentity?: string;
@@ -74,6 +80,7 @@ export class Dispatcher {
 
   constructor(private readonly options: DispatcherOptions = {}) {
     this.home = options.home ?? homedir();
+    this.trust = new TrustStore(defaultPaths(this.home).trustFile);
     this.now = options.now ?? (() => new Date());
     this.store = new AuthorityStore(this.home);
     this.bootIdentity = (options.bootIdentity ?? linuxBootIdentity)();
@@ -170,8 +177,17 @@ export class Dispatcher {
         if (maintenance) this.store.pause(maintenance.id, "active");
         return { maintenance: this.store.maintenance() };
       }
+      case "trust_project":
+        if (!isAbsolute(request.cwd)) throw new AuthorityError("INVALID_PROJECT", "Trust requires an absolute project path");
+        this.trust.trust(request.cwd);
+        return { trusted: request.cwd };
       case "create_job": {
         const definition = request.definition;
+        checkPayloadLength("name", definition.name, LIMITS.maxNameChars);
+        checkPayloadLength("command", definition.command, LIMITS.maxCommandChars);
+        for (const field of ["prompt", "successPrompt", "failurePrompt"] as const) {
+          checkPayloadLength(field, definition[field], LIMITS.maxPromptChars);
+        }
         const count = this.store.snapshot().jobs.filter(({ job }) => !job.cancelled && job.scope === definition.scope &&
           (job.scope === "global" || job.projectPath === definition.projectPath)).length;
         if (count >= LIMITS.maxJobsPerScope) throw new AuthorityError("JOB_LIMIT", "Scope job limit reached; cancel unused jobs");
@@ -200,6 +216,7 @@ export class Dispatcher {
       case "update_prompt": {
         this.getVisible(request.jobId, request.cwd);
         requireText(request.prompt, "prompt");
+        checkPayloadLength("prompt", request.prompt, LIMITS.maxPromptChars);
         return this.store.updateJob(request.jobId, (job) => {
           job.prompt = request.prompt;
           job.updatedAt = this.now().toISOString();
@@ -355,6 +372,7 @@ export class Dispatcher {
     if (job.cancelled || (!job.enabled && !job.manualRequested) || job.terminated || (!job.manualRequested && Date.parse(job.nextRunAt) > at.getTime())) return;
     if (this.store.snapshot().runs.some((run) => run.jobId === job.id && active(run))) return;
     const forced = Boolean(job.manualRequested);
+    if (!forced && job.scope === "project" && (!job.projectPath || !this.trust.isTrusted(job.projectPath))) return;
     if (!forced && decideDue(job, at, this.options.tickMs ?? TICK_MS).action === "skip") {
       this.store.updateJob(job.id, (entry) => {
         if (!entry.skippedSlotsThrough || Date.parse(entry.nextRunAt) > Date.parse(entry.skippedSlotsThrough)) {

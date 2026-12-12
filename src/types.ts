@@ -10,6 +10,16 @@
 export type ScheduleScope = "global" | "project";
 export type ExecutionTarget = "session" | "background";
 
+/** Wall-clock anchor for interval schedules (local timezone). */
+export interface IntervalAnchor {
+  /** Hour 0-23 local. */
+  hour: number;
+  /** Minute 0-59 local. */
+  minute: number;
+  /** Original human string, e.g. "09:00". */
+  at: string;
+}
+
 /** Interval schedule: every N minutes / hours / days. */
 export interface IntervalSchedule {
   type: "interval";
@@ -17,6 +27,12 @@ export interface IntervalSchedule {
   everyMs: number;
   /** Original human string, e.g. "30m", "2h", "1d". */
   every: string;
+  /**
+   * Optional wall-clock phase: ticks at HH:MM + k*everyMs (local time)
+   * instead of counting from creation. e.g. every 2h at 09:00 →
+   * 09:00, 11:00, 13:00, …
+   */
+  anchor?: IntervalAnchor;
 }
 
 /** Daily wall-clock schedule (local timezone). */
@@ -80,7 +96,8 @@ export type JobStatus = "ok" | "error" | "skipped" | "locked" | null;
 
 /** Per-run ledger status (append-only forensic trail). */
 export type RunStatus =
-  | "delivered"
+  | "delivered" // fire prompt sent (delivery receipt, written at send time)
+  | "ok" // fired agent turn settled (completion receipt, appended on settle)
   | "error"
   | "skipped"
   | "locked";
@@ -206,6 +223,22 @@ export interface JobRun {
   missedWindow: MissedWindowPolicy;
   /** Job action that fired (prompt/shell/…). */
   action?: JobAction;
+}
+
+/** A fired agent turn settled — everything needed to append its completion ledger row. */
+export interface FireCompletionMeta {
+  jobId: string;
+  jobName: string;
+  scope: ScheduleScope;
+  projectPath?: string;
+  /** Same key as the delivery row (forced runs use their force key). */
+  idempotencyKey: string;
+  source: FireSource;
+  tier: PrivilegeTier;
+  missedWindow: MissedWindowPolicy;
+  action: JobAction;
+  /** ISO timestamp of the delivery (turn-start proxy for the completion row). */
+  firedAt: string;
 }
 
 export interface DueDecision {

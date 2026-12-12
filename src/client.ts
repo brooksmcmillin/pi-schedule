@@ -37,6 +37,10 @@ export class SchedulerClient implements ScheduleToolStore {
     }
   }
 
+  async trustProject(cwd: string): Promise<void> {
+    await this.control.request({ op: "trust_project", cwd });
+  }
+
   async create(input: CreateJobInput): Promise<AuthorityJob> {
     if (!input.target || !input.executionCwd || (input.target === "session" && !input.ownerSessionId)) {
       throw new AuthorityError("INVALID_JOB", "Explicit execution target, workspace and session owner required");

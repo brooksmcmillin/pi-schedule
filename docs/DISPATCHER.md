@@ -31,6 +31,7 @@ not supplied by this dispatcher transport.
 - Create sends definition fields only. Dispatcher time sets initial timing and
   IDs; create/edit/cancel/manual-run requests are centrally arbitrated. Scope
   limits and the create rate limit are enforced in the dispatcher.
+- An unclaimed automatic project slot waiting for consent reports `waiting_for_project_trust`, not an owner or timing incident. Active and failed executions are still monitored.
 - Global/project scope controls listing/edit visibility. Delivery additionally
   requires the explicit target, absolute execution workspace and, for session
   work, exact session ID plus current registration generation.
