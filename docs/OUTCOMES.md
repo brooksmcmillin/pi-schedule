@@ -116,10 +116,12 @@ checks. A proven reboot that closes a run without an alertable failure also
 retires its matching alert without claiming application success. The watchdog
 matches closure by run generation or, for an alert raised before a run starts,
 by scheduled slot, so a later failure can open a new incident.
-For older alerts without either identity, it uses the opening time and retained
-run history to distinguish a later failure; without that evidence it keeps the
-existing incident open. History labels the interruption and does not invent
-completion or notification success.
+For older alerts without either identity, the watchdog can infer a failed run
+only if it is the sole retained failure since the last successful run and had
+already ended when the alert opened. With competing failures, the watchdog
+keeps the existing incident open rather than guessing which run was resolved.
+History labels the interruption and does not invent completion or notification
+success.
 
 Protocol v2 rejects v1 clients before mutation, because a v1 receiver acknowledges
 handoff as completion. Reload clients and restart dispatcher together. Schema v1

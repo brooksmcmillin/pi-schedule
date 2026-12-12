@@ -216,19 +216,22 @@ describe("durable incident reconciliation", () => {
     state = reconcileAlerts(state, observe(61, reenabled, [abandoned, replacement, next]), clock(61));
     expect(state.outbox.map((event) => event.kind)).toEqual(["incident", "recovery", "incident"]);
   });
-  it.each([true, false])("splits a legacy alert only when dismissal and the next run bracket its opening (%s)", (distinct) => {
+  it.each([true, false])("closes a legacy alert only when the dismissed failure can be identified (sole failure: %s)", (soleFailure) => {
     const key = "store:job:job";
     const status = "failed_outcome: inspect run/application/notification receipt; reconcile before any replay";
     const legacy = { version: 1 as const, incidents: { [key]: { id: "original", status } },
       outbox: [{ id: "original", key, kind: "incident" as const, status, at: clock(3).toISOString(), attempts: 1 }] };
     const dismissed = run({ state: "completed", endedAt: clock(1).toISOString(),
       receipt: { ...receipt, application: "failed", pauseAfterRun: true } });
-    const next = run({ generation: 2, runId: "next", slotId: `job:${clock(60).toISOString()}`, state: "failed",
-      claimedAt: clock(distinct ? 60 : 2).toISOString() });
+    // The second failure can commit after the opening timestamp but before the snapshot is read.
+    const concurrent = run({ generation: 2, runId: "concurrent", slotId: `job:${clock(2).toISOString()}`,
+      state: "failed", claimedAt: clock(2).toISOString(), endedAt: clock(3.001).toISOString() });
+    const later = run({ generation: 3, runId: "later", slotId: `job:${clock(60).toISOString()}`,
+      state: "failed", claimedAt: clock(60).toISOString(), endedAt: clock(61).toISOString() });
     const reenabled = job({ nextRunAt: clock(120).toISOString(), recoveredFailuresDismissedThrough: 1 });
-    const state = reconcileAlerts(legacy, observe(61, reenabled, [dismissed, next]), clock(61));
-    expect(state.outbox.map((event) => event.kind)).toEqual(distinct ? ["incident", "recovery", "incident"] : ["incident"]);
-    expect(state.incidents[key]?.id).toBe(distinct ? state.outbox[2]?.id : "original");
+    const state = reconcileAlerts(legacy, observe(61, reenabled, soleFailure ? [dismissed] : [dismissed, concurrent, later]), clock(61));
+    expect(state.outbox.map((event) => event.kind)).toEqual(soleFailure ? ["incident", "recovery"] : ["incident"]);
+    expect(state.incidents[key]?.id).toBe(soleFailure ? undefined : "original");
   });
   it.each(["interrupted", "worker_error"] as const)("does not recover a legacy failure alert for an unrelated %s", (outcome) => {
     const key = "store:job:job";

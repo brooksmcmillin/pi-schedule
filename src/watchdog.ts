@@ -13,9 +13,9 @@ export interface WatchdogConfig { maintenanceUntil?: string; maintenanceJobIds?:
 type SettledRun = Pick<AuthorityRun, "generation" | "slotId">;
 export interface Observation {
   key: string; status: string; incident: boolean; jobId?: string; slotId?: string; successfulRunId?: string;
-  runGeneration?: number; claimedAt?: string;
+  runGeneration?: number;
   dismissedFailures?: SettledRun[]; closedInterruptions?: SettledRun[];
-  failuresSinceSuccess?: { generation: number; endedAt: string }[];
+  soleFailure?: { generation: number; endedAt: string };
 }
 export interface AlertEvent { id: string; key: string; kind: "incident" | "recovery"; status: string; at: string; attempts: number; delivered?: boolean }
 interface OpenIncident {
@@ -82,16 +82,14 @@ export function inspectWatchdog(snapshot: AuthorityState, health: DispatcherHeal
       .map(({ generation, slotId }) => ({ generation, slotId }));
     runs.sort((a, b) => b.generation - a.generation);
     const success = runs.find(successful);
-    const failuresSinceSuccess = runs.flatMap((run) =>
-      run.generation > (success?.generation ?? 0) && run.endedAt && runFailedOutcome(run)
-        ? [{ generation: run.generation, endedAt: run.endedAt }] : []);
+    const [failure, otherFailure] = runs.filter((run) =>
+      run.generation > (success?.generation ?? 0) && runFailedOutcome(run));
     const add = (status: string, incident = false, run?: AuthorityRun) => observations.push({
       key, jobId: job.id, status, incident, slotId: run?.slotId ?? (incident ? idempotencyKeyFor(job) : undefined), successfulRunId,
       dismissedFailures: dismissedFailures.length ? dismissedFailures : undefined,
       closedInterruptions: closedInterruptions.length ? closedInterruptions : undefined,
-      failuresSinceSuccess: failuresSinceSuccess.length ? failuresSinceSuccess : undefined,
+      soleFailure: !otherFailure && failure?.endedAt ? { generation: failure.generation, endedAt: failure.endedAt } : undefined,
       runGeneration: incident && run?.state !== "claimed" ? run?.generation : undefined,
-      claimedAt: incident ? run?.claimedAt : undefined,
     });
     if (maintenance || config.maintenanceJobIds?.includes(job.id)) { add("maintenance"); continue; }
     if (job.cancelled) { add("disabled"); continue; }
@@ -146,12 +144,12 @@ export function reconcileAlerts(previous: WatchdogState, observations: Observati
     const hasBinding = generation !== undefined || incident.slotId !== undefined;
     const matches = (run: SettledRun) => generation !== undefined
       ? run.generation === generation : run.slotId === incident.slotId;
-    // Legacy failed-outcome alerts lack identity. Reconstruct the newest failure already visible at opening.
-    const legacyFailure = !hasBinding && opening?.status.startsWith("failed_outcome:")
-      ? observed?.failuresSinceSuccess?.find((run) => Date.parse(run.endedAt) <= openedAt) : undefined;
+    // The legacy opening timestamp predates its authority read and cannot rank competing failures.
+    const soleFailure = observed?.soleFailure;
+    const legacyFailure = !hasBinding && opening?.status.startsWith("failed_outcome:") &&
+      soleFailure && Date.parse(soleFailure.endedAt) <= openedAt ? soleFailure : undefined;
     const dismissed = observed?.dismissedFailures?.some((run) => hasBinding ? matches(run) :
-      run.generation === legacyFailure?.generation && (!observed.incident ||
-        (openedAt < Date.parse(observed.claimedAt ?? "") && run.generation < (observed.runGeneration ?? 0))));
+      !observed.incident && run.generation === legacyFailure?.generation);
     const interruptionClosed = hasBinding && observed?.closedInterruptions?.some(matches);
     const newSuccess = observed?.successfulRunId && observed.successfulRunId !== incident.successfulRunId;
     if (!dismissed && !interruptionClosed && !newSuccess) {
