@@ -221,7 +221,8 @@ describe("durable incident reconciliation", () => {
     const status = "failed_outcome: inspect run/application/notification receipt; reconcile before any replay";
     const legacy = { version: 1 as const, incidents: { [key]: { id: "original", status } },
       outbox: [{ id: "original", key, kind: "incident" as const, status, at: clock(3).toISOString(), attempts: 1 }] };
-    const dismissed = run({ state: "completed", receipt: { ...receipt, application: "failed", pauseAfterRun: true } });
+    const dismissed = run({ state: "completed", endedAt: clock(1).toISOString(),
+      receipt: { ...receipt, application: "failed", pauseAfterRun: true } });
     const next = run({ generation: 2, runId: "next", slotId: `job:${clock(60).toISOString()}`, state: "failed",
       claimedAt: clock(distinct ? 60 : 2).toISOString() });
     const reenabled = job({ nextRunAt: clock(120).toISOString(), recoveredFailuresDismissedThrough: 1 });
@@ -229,16 +230,17 @@ describe("durable incident reconciliation", () => {
     expect(state.outbox.map((event) => event.kind)).toEqual(distinct ? ["incident", "recovery", "incident"] : ["incident"]);
     expect(state.incidents[key]?.id).toBe(distinct ? state.outbox[2]?.id : "original");
   });
-  it("does not recover a legacy failure alert when an unrelated run is closed by reboot", () => {
+  it.each(["interrupted", "worker_error"] as const)("does not recover a legacy failure alert for an unrelated %s", (outcome) => {
     const key = "store:job:job";
     const scheduled = job({ nextRunAt: clock(120).toISOString() });
-    const failed = run({ state: "failed" });
+    const failed = run({ state: "failed", endedAt: at });
     const active = run({ generation: 2, runId: "active", slotId: `job:${clock(1).toISOString()}`,
       claimedAt: clock(1).toISOString(), startedAt: clock(1).toISOString() });
     const initial = reconcileAlerts(emptyWatchdogState(), observe(3, scheduled, [failed, active]), clock(3));
     delete initial.incidents[key]!.runGeneration;
     delete initial.incidents[key]!.slotId;
-    const closed = { ...active, state: "failed" as const, recoveredAfterReboot: "interrupted" as const };
+    const closed = { ...active, state: "failed" as const, recoveredAfterReboot: outcome, endedAt: clock(4).toISOString() };
+    scheduled.recoveredFailuresDismissedThrough = 2;
     const later = run({ generation: 3, runId: "later", slotId: `job:${clock(60).toISOString()}`,
       claimedAt: clock(60).toISOString(), state: "failed" });
     const state = reconcileAlerts(initial, observe(61, scheduled, [failed, closed, later]), clock(61));
@@ -255,7 +257,7 @@ describe("durable incident reconciliation", () => {
         outbox: [{ id: "original", key, kind: "incident", status, at, attempts: 1, delivered: true }] };
       writeFileSync(path, JSON.stringify(legacy));
       expect(readWatchdogState(path)).toEqual(legacy);
-      const recovered = run({ state: "failed", recoveredAfterReboot: "worker_error" });
+      const recovered = run({ state: "failed", recoveredAfterReboot: "worker_error", endedAt: at });
       const scheduled = job({ nextRunAt: clock(60).toISOString() });
       const rebound = persistAlerts(path, observe(3, scheduled, [recovered]), clock(3));
       expect(rebound.outbox).toEqual(legacy.outbox);
