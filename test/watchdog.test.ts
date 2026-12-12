@@ -229,6 +229,22 @@ describe("durable incident reconciliation", () => {
     expect(state.outbox.map((event) => event.kind)).toEqual(distinct ? ["incident", "recovery", "incident"] : ["incident"]);
     expect(state.incidents[key]?.id).toBe(distinct ? state.outbox[2]?.id : "original");
   });
+  it("does not recover a legacy failure alert when an unrelated run is closed by reboot", () => {
+    const key = "store:job:job";
+    const scheduled = job({ nextRunAt: clock(120).toISOString() });
+    const failed = run({ state: "failed" });
+    const active = run({ generation: 2, runId: "active", slotId: `job:${clock(1).toISOString()}`,
+      claimedAt: clock(1).toISOString(), startedAt: clock(1).toISOString() });
+    const initial = reconcileAlerts(emptyWatchdogState(), observe(3, scheduled, [failed, active]), clock(3));
+    delete initial.incidents[key]!.runGeneration;
+    delete initial.incidents[key]!.slotId;
+    const closed = { ...active, state: "failed" as const, recoveredAfterReboot: "interrupted" as const };
+    const later = run({ generation: 3, runId: "later", slotId: `job:${clock(60).toISOString()}`,
+      claimedAt: clock(60).toISOString(), state: "failed" });
+    const state = reconcileAlerts(initial, observe(61, scheduled, [failed, closed, later]), clock(61));
+    expect(state.outbox).toEqual(initial.outbox);
+    expect(state.incidents[key]?.id).toBe(initial.incidents[key]?.id);
+  });
   it("reads a legacy open incident and binds it when its recovered failure is observed", () => {
     const root = mkdtempSync(join(tmpdir(), "watchdog-legacy-"));
     try {

@@ -137,17 +137,18 @@ export function reconcileAlerts(previous: WatchdogState, observations: Observati
     const generation = incident.runGeneration ?? incident.dismissibleFailureGeneration;
     const opening = openings.get(incident.id);
     const openedAt = Date.parse(opening?.at ?? "");
-    const matches = (run: SettledRun) => {
-      if (generation !== undefined) return run.generation === generation;
-      if (incident.slotId !== undefined) return run.slotId === incident.slotId;
+    const hasBinding = generation !== undefined || incident.slotId !== undefined;
+    const matches = (run: SettledRun) => generation !== undefined
+      ? run.generation === generation : run.slotId === incident.slotId;
+    const dismissed = observed?.dismissedFailures?.some((run) => {
+      if (hasBinding) return matches(run);
       // Legacy alerts have no run/slot identity. Split only with evidence of a distinct later run.
       const oldRunAt = /^(start|completion)_overdue:/.test(opening?.status ?? "") && run.slotId.startsWith(`${observed?.jobId}:`)
         ? Date.parse(run.slotId.slice(`${observed?.jobId}:`.length)) : Date.parse(run.claimedAt);
       return oldRunAt <= openedAt && openedAt < Date.parse(observed?.claimedAt ?? "") &&
         observed?.runGeneration !== undefined && run.generation < observed.runGeneration;
-    };
-    const dismissed = observed?.dismissedFailures?.some(matches);
-    const interruptionClosed = observed?.closedInterruptions?.some(matches);
+    });
+    const interruptionClosed = hasBinding && observed?.closedInterruptions?.some(matches);
     const newSuccess = observed?.successfulRunId && observed.successfulRunId !== incident.successfulRunId;
     if (!dismissed && !interruptionClosed && !newSuccess) {
       if (observed?.incident) {
