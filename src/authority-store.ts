@@ -141,7 +141,7 @@ export class AuthorityStore {
     });
   }
 
-  start(fence: RunFence, at: string): AuthorityRun {
+  start(fence: RunFence, at: string, bootIdentity?: string): AuthorityRun {
     requireTimestamp(at);
     return this.mutate((state) => {
       this.requireAdmission();
@@ -149,6 +149,7 @@ export class AuthorityStore {
       if (run.state !== "claimed") throw new AuthorityError("INVALID_TRANSITION", "Only a claimed run can start");
       run.state = "started";
       run.startedAt = at;
+      run.bootIdentity = bootIdentity;
       run.updatedAt = at;
       return run;
     });
@@ -193,7 +194,7 @@ export class AuthorityStore {
   }
 
   /** Execution acknowledgment, not a claim of application success or exactly-once effects. */
-  acknowledge(fence: RunFence, outcome: "completed" | "failed", nextRunAt: string, at: string, detail?: string, lastShell?: AuthorityJob["lastShell"], result: ExecutionResult = {}): AuthorityRun {
+  acknowledge(fence: RunFence, outcome: "completed" | "failed", nextRunAt: string, at: string, detail?: string, lastShell?: AuthorityJob["lastShell"], result: ExecutionResult & Pick<AuthorityRun, "recoveredAfterReboot"> = {}): AuthorityRun {
     requireTimestamp(nextRunAt);
     requireTimestamp(at);
     if (outcome !== "completed" && outcome !== "failed") throw new AuthorityError("INVALID_REQUEST", "Invalid execution outcome");
@@ -204,6 +205,7 @@ export class AuthorityStore {
       run.updatedAt = at;
       run.endedAt = at;
       run.uncertainty = undefined;
+      run.recoveredAfterReboot = result.recoveredAfterReboot;
       run.detail = detail;
       run.receipt = boundReceipt(result.receipt, run.runId, run.jobId);
       run.receiptInvalid = Boolean(result.receiptInvalid || (result.receipt !== undefined && !run.receipt));

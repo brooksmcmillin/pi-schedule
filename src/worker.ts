@@ -1,10 +1,11 @@
 import { SchedulerClient } from "./client.js";
 import { spawn } from "node:child_process";
-import { closeSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ScheduledJob } from "./types.js";
 import { boundReceipt, ExecutionFailure, type ExecutionResult } from "./outcome.js";
+import { writePrivateJson, writePrivateText } from "./watchdog-health.js";
 
 const GUARD = fileURLToPath(new URL("./worker-guard.ts", import.meta.url));
 const RUN_TIMEOUT_MS = 10 * 60_000; // Below the job lock's 30-minute stale threshold.
@@ -87,6 +88,42 @@ export interface PromptExecutorOptions {
   processRunner?: typeof runProcess;
 }
 
+function readWorkerArtifact(path: string): unknown {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+  try {
+    const stat = fstatSync(fd);
+    const limit = 16_384;
+    if (!stat.isFile() || stat.size > limit) throw new Error("Invalid worker artifact");
+    const bytes = Buffer.alloc(limit + 1);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const count = readSync(fd, bytes, offset, bytes.length - offset, null);
+      if (!count) break;
+      offset += count;
+    }
+    if (offset > limit) throw new Error("Oversized worker artifact");
+    return JSON.parse(bytes.toString("utf8", 0, offset));
+  } finally { closeSync(fd); }
+}
+
+export function workerRecordedError(directory: string, runId: string, jobId: string): boolean {
+  return ["execution-error.json", "result.json"].some((name) => {
+    try {
+      const result = readWorkerArtifact(join(directory, name)) as { runId?: unknown; jobId?: unknown; status?: unknown } | null;
+      return result?.runId === runId && result.jobId === jobId && result.status === "error";
+    } catch { return false; }
+  });
+}
+
+export function readPromptReceipt(directory: string, runId: string, jobId: string): ExecutionResult {
+  try {
+    const receipt = readWorkerArtifact(join(directory, "application.json"));
+    return { receipt, receiptInvalid: !boundReceipt(receipt, runId, jobId) };
+  } catch (error) {
+    return { receiptInvalid: (error as NodeJS.ErrnoException).code !== "ENOENT" };
+  }
+}
+
 export function createPromptExecutor(options: PromptExecutorOptions) {
   return async (body: string, job: ScheduledJob, runId: string): Promise<ExecutionResult> => {
     const directory = join(options.resultsDir, runId);
@@ -104,17 +141,7 @@ export function createPromptExecutor(options: PromptExecutorOptions) {
     const record = (data: Record<string, unknown>) => writeFileSync(resultFile, JSON.stringify({ ...metadata, ...data }, null, 2) + "\n", { mode: 0o600 });
     record({ status: "running" });
     let processExit: ExecutionResult["processExit"];
-    const readOutcome = (): ExecutionResult => {
-      let receipt: unknown;
-      let receiptInvalid = false;
-      try {
-        receipt = JSON.parse(readFileSync(join(directory, "application.json"), "utf8"));
-        receiptInvalid = !boundReceipt(receipt, runId, job.id);
-      } catch (error) {
-        receiptInvalid = (error as NodeJS.ErrnoException).code !== "ENOENT";
-      }
-      return { receipt, receiptInvalid, processExit };
-    };
+    const readOutcome = (): ExecutionResult => ({ ...readPromptReceipt(directory, runId, job.id), processExit });
     try {
       const result = await (options.processRunner ?? runProcess)(options.piCommand ?? process.env["PI_SCHEDULE_PI"] ?? "pi", [
         "--print", "--session-dir", join(directory, "sessions"), "--extension", GUARD,
@@ -127,8 +154,14 @@ export function createPromptExecutor(options: PromptExecutorOptions) {
       record({ status: "completed", endedAt: new Date().toISOString(), exitCode: result.code });
       return { detail: "background execution completed", ...readOutcome() };
     } catch (error) {
-      record({ status: "error", endedAt: new Date().toISOString(), error: String(error) });
-      throw new ExecutionFailure(String(error), readOutcome());
+      const outcome = readOutcome();
+      try { writePrivateJson(join(directory, "execution-error.json"), { runId, jobId: job.id, status: "error" }); }
+      catch { console.error("[pi-schedule] Could not persist worker error marker"); }
+      try { writePrivateJson(resultFile, { runId, jobId: job.id, status: "error", startedAt: metadata.startedAt, endedAt: new Date().toISOString() }); }
+      catch { console.error("[pi-schedule] Could not persist worker error result"); }
+      try { writePrivateText(join(directory, "error.log"), `${String(error)}\n`); }
+      catch { console.error("[pi-schedule] Could not persist worker diagnostics"); }
+      throw new ExecutionFailure(String(error), outcome);
     }
   };
 }

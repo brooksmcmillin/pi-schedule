@@ -59,22 +59,30 @@ export function inspectWatchdog(snapshot: AuthorityState, health: DispatcherHeal
     let successfulRunId: string | undefined;
     const add = (status: string, incident = false, run?: AuthorityRun) => observations.push({ key, jobId: job.id, status, incident, slotId: run?.slotId, successfulRunId });
     if (maintenance || config.maintenanceJobIds?.includes(job.id)) { add("maintenance"); continue; }
-    if (job.cancelled || (!job.enabled && !job.terminated)) { add("disabled"); continue; }
+    if (job.cancelled) { add("disabled"); continue; }
     const runs = snapshot.runs.filter((run) => run.jobId === job.id).sort((a, b) => b.generation - a.generation);
     successfulRunId = runs.find(successful)?.runId;
     const latest = runs[0];
     const running = runs.find(active);
+    const failedOutcome = (run: AuthorityRun) => (run.state === "failed" && run.recoveredAfterReboot !== "interrupted") || run.receiptInvalid ||
+      run.receipt?.notification === "failed" || (run.receipt && !applicationSucceeded(run.receipt) && run.receipt.application !== "unverified");
     // A new attempt does not erase a previous failed/overdue outcome until success.
     const unresolved = runs.slice(0, runs.findIndex(successful) < 0 ? runs.length : runs.findIndex(successful))
-      .filter((run) => run.state !== "interrupted" || run.startedAt);
-    const bad = unresolved.find((run) => run.state === "failed" || run.receiptInvalid ||
-      run.receipt?.notification === "failed" || (run.receipt && !applicationSucceeded(run.receipt) && run.receipt.application !== "unverified"));
+      .filter((run) => (run.state !== "interrupted" || run.startedAt) &&
+        (!run.recoveredAfterReboot || run.generation > (job.recoveredFailuresDismissedThrough ?? 0)));
+    if (!job.enabled && !job.terminated) {
+      const recoveredFailure = unresolved.find((run) => run.recoveredAfterReboot && failedOutcome(run));
+      if (recoveredFailure) add("failed_outcome: inspect recovered run/application/notification receipt", true, recoveredFailure);
+      else add("disabled");
+      continue;
+    }
+    const bad = unresolved.find(failedOutcome);
     if (bad) { add("failed_outcome: inspect run/application/notification receipt; reconcile before any replay", true, bad); continue; }
     if (running?.uncertainty) { add("unknown_execution: reconcile executor and external effects; do not retry blindly", true, running); continue; }
     if (running?.startedAt && at - Date.parse(running.startedAt) > WATCHDOG_LIMITS.completionMs && job.action === "prompt") {
       add("stale_running: inspect executor; watchdog never stops or retries it", true, running); continue;
     }
-    const overdue = unresolved.find((run) => at - slotTime(job, run) > WATCHDOG_LIMITS.completionMs);
+    const overdue = unresolved.find((run) => !run.recoveredAfterReboot && at - slotTime(job, run) > WATCHDOG_LIMITS.completionMs);
     if (overdue) { add("completion_overdue: no successful application receipt by slot+12m", true, overdue); continue; }
     if (running) {
       if (!running.startedAt && at - slotTime(job, running) > WATCHDOG_LIMITS.startMs) add("start_overdue: claimed slot has no start", true, running);

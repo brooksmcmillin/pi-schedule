@@ -83,11 +83,11 @@ application success with notification failure still updates application completi
 List shows this timestamp even when next due advanced; it does not infer a desired
 success frequency or hide a late/missing successful outcome.
 
-## Crash recovery (no automatic external-effect retries)
+## Crash recovery (no automatic replay of interrupted slots)
 
 A restarted dispatcher safely interrupts **claimed/pre-begin** offers: its old
 connection cannot begin them. Started work becomes `executor_or_effect_unknown`
-and stays active, blocking replacement regardless of age. A dispatcher can die
+and by default stays active, blocking replacement regardless of age. A dispatcher can die
 while a detached child remains alive; acquiring its singleton lock is not proof
 that the child or an external effect stopped.
 
@@ -100,6 +100,18 @@ bound `receipt`. This records terminal completion/failure and advances cadence;
 it does not rerun the ambiguous slot. These confirmations are attestations, not
 liveness probes or a same-UID security boundary. Never supply them from elapsed
 time or a missing acknowledgment. Old generations still cannot alter current work.
+
+For [opted-in Linux jobs](DISPATCHER.md#opt-in-to-cadence-recovery-after-a-linux-reboot),
+proof of a different boot on the same host ends the interrupted attempt and
+schedules the next regular run from recovery time, or later if the clock moved
+back and would reopen a consumed regular slot. This is not application success:
+missing receipts remain unverified. A valid persisted receipt is retained,
+including any `pauseAfterRun` request; normal run caps and disablement still apply.
+The watchdog does not page for the recovered interruption itself, but still
+reports invalid/failing receipts and a failed or overdue next run. A deliberate
+`missedWindow=skip` advance is not an incident. An explicit disable dismisses
+previous recovered failures; an automatic receipt pause alone does not. History
+labels the interruption and does not invent completion or notification success.
 
 Protocol v2 rejects v1 clients before mutation, because a v1 receiver acknowledges
 handoff as completion. Reload clients and restart dispatcher together. Schema v1

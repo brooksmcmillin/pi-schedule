@@ -39,8 +39,10 @@ export function applicationSucceeded(receipt: ApplicationReceipt | undefined): b
 }
 
 export function outcomeSummary(run: {
-  state: string; uncertainty?: string; receipt?: ApplicationReceipt; receiptInvalid?: boolean;
+  state: string; uncertainty?: string; recoveredAfterReboot?: "interrupted" | "worker_error"; receipt?: ApplicationReceipt; receiptInvalid?: boolean;
 }): string {
-  const execution = run.uncertainty ? "unknown (reconciliation required)" : run.state;
+  const execution = run.uncertainty ? "unknown (reconciliation required)" :
+    run.recoveredAfterReboot === "worker_error" ? "failed (worker error before reboot; cadence advanced without replay)" :
+    run.recoveredAfterReboot ? "interrupted (host reboot; cadence advanced without replay)" : run.state;
   return `execution-${execution}; outcome-${run.receipt?.application ?? "unverified"}; notification-${run.receipt?.notification ?? "unverified"}${run.receiptInvalid ? "; invalid/mismatched receipt" : ""}`;
 }

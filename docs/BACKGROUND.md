@@ -21,6 +21,8 @@ one overdue slot and `skip` advances a missed slot without execution. Registered
 connection generations fence delivery starts and acknowledgments; an old
 connection cannot complete a replacement generation's run. A session switch after
 an effect starts may leave an ambiguous run for reconciliation, not automatic replay.
+Recurring jobs that can start safely from fresh state may [opt in to resuming
+cadence after a proven Linux reboot](DISPATCHER.md#opt-in-to-cadence-recovery-after-a-linux-reboot).
 
 Background jobs retain their creating workspace and use normal Pi credentials,
 settings, instructions and extensions. **Fresh context is not an OS sandbox or a
@@ -40,7 +42,8 @@ Prompt runs save private files under
 
 - `sessions/`: fresh transcript, never a resumed controller session
 - `stdout.log`, `stderr.log`: headless process output
-- `result.json`: run/job/workspace identity, status and timestamps
+- `result.json`: run/job identity, status and timestamps; normally also the workspace
+- `error.log`: private detailed worker diagnostic on failure; the recovery metadata stays compact
 
 History links execution details. No background result enters an interactive
 session. Background notify/message actions write to the service log. Shell output
@@ -49,8 +52,10 @@ and exit status remain on the job. Retention/pruning is an explicit operator act
 The child timeout is 10 minutes. Timeout, service shutdown and parent completion
 clean up the run's process group. A successful child means execution completed,
 not application success. On unexpected dispatcher death, started executions stay
-blocked until their processes and external effects are reconciled. This does not
-guarantee exactly-once external side effects.
+blocked until their processes and external effects are reconciled by default.
+The [Linux reboot opt-in](DISPATCHER.md#opt-in-to-cadence-recovery-after-a-linux-reboot)
+can advance eligible jobs without replay. Neither policy guarantees exactly-once
+external side effects.
 
 ## Existing host compatibility and migration
 
