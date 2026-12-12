@@ -83,11 +83,11 @@ application success with notification failure still updates application completi
 List shows this timestamp even when next due advanced; it does not infer a desired
 success frequency or hide a late/missing successful outcome.
 
-## Crash recovery (no automatic external-effect retries)
+## Crash recovery (no automatic replay of interrupted slots)
 
 A restarted dispatcher safely interrupts **claimed/pre-begin** offers: its old
 connection cannot begin them. Started work becomes `executor_or_effect_unknown`
-and stays active, blocking replacement regardless of age. A dispatcher can die
+and by default stays active, blocking replacement regardless of age. A dispatcher can die
 while a detached child remains alive; acquiring its singleton lock is not proof
 that the child or an external effect stopped.
 
@@ -100,6 +100,30 @@ bound `receipt`. This records terminal completion/failure and advances cadence;
 it does not rerun the ambiguous slot. These confirmations are attestations, not
 liveness probes or a same-UID security boundary. Never supply them from elapsed
 time or a missing acknowledgment. Old generations still cannot alter current work.
+
+For [opted-in Linux jobs](DISPATCHER.md#opt-in-to-cadence-recovery-after-a-linux-reboot),
+proof of a different boot on the same host ends the interrupted attempt and
+schedules the next regular run from recovery time, or later if the clock moved
+back and would reopen a consumed regular slot. This is not application success:
+missing receipts remain unverified. A valid persisted receipt is retained,
+including any `pauseAfterRun` request; normal run caps and disablement still apply.
+The watchdog does not page for the recovered interruption itself, but still
+reports invalid/failing receipts and a failed or overdue next run. A deliberate
+`missedWindow=skip` advance is not an incident. The watchdog can retire a
+pre-start alert when a deliberate skip advances past that unstarted slot, even
+if it misses several checks. This does not record a successful run. A failed run that pauses itself
+still alerts. An explicit disable dismisses those and recovered failures through
+the current run generation, even if the job is re-enabled between watchdog
+checks. A proven reboot that closes a run without an alertable failure also
+retires its matching alert without claiming application success. The watchdog
+matches closure by run generation or, for an alert raised before a run starts,
+by scheduled slot, so a later failure can open a new incident.
+For older alerts without either identity, the watchdog can infer a failed run
+only if it is the sole retained failure since the last successful run and had
+already ended when the alert opened. With competing failures, the watchdog
+keeps the existing incident open rather than guessing which run was resolved.
+History labels the interruption and does not invent completion or notification
+success.
 
 Protocol v2 rejects v1 clients before mutation, because a v1 receiver acknowledges
 handoff as completion. Reload clients and restart dispatcher together. Schema v1

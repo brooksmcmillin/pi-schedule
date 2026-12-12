@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AuthorityClient } from "../src/authority-protocol.js";
 import { Dispatcher, type Delivery, type OwnerConnection } from "../src/dispatcher.js";
 import type { AuthorityJob } from "../src/authority-types.js";
+import { inspectWatchdog } from "../src/watchdog.js";
 
 const at = "2026-11-09T00:00:00.000Z";
 const exec = promisify(execFile);
@@ -125,6 +126,32 @@ describe("dispatcher", () => {
     expect(dispatcher.store.snapshot().jobs[0]?.job.enabled).toBe(false);
     dispatcher.scan();
     expect(execute).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects forged watchdog closure metadata in create_job", async () => {
+    const { dispatcher, client } = fixture();
+    await dispatcher.start();
+    const { name, prompt, target, executionCwd, action, schedule, scope, missedWindow, tier } = job();
+    const definition = { name, prompt, target, executionCwd, action, schedule, scope, missedWindow, tier };
+    for (const metadata of [{ recoveredFailuresDismissedThrough: 10 }, { skippedSlotsThrough: new Date().toISOString() }]) {
+      const forged = { ...definition, ...metadata };
+      await expect(client.request({ op: "create_job", definition: forged })).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+    }
+    expect(dispatcher.store.snapshot().jobs).toEqual([]);
+    await expect(client.request({ op: "create_job", definition })).resolves.toMatchObject({ name, enabled: true });
+  });
+
+  it("alerts on a failed first run that pauses itself until explicitly disabled", async () => {
+    const { dispatcher } = fixture({ execute: async ({ fence }) => ({
+      receipt: { version: 1, runId: fence.runId, jobId: fence.jobId, application: "failed", notification: "sent", pauseAfterRun: true },
+    }) });
+    dispatcher.store.addJob(job());
+    await dispatcher.start();
+    await vi.waitFor(() => expect(dispatcher.store.snapshot().jobs[0]?.job.enabled).toBe(false));
+    const observation = () => inspectWatchdog(dispatcher.store.snapshot(), { checkedAt: at }, new Date(at))[1];
+    expect(observation()).toMatchObject({ incident: true, status: expect.stringMatching(/^failed_outcome/) });
+    dispatcher.request({ op: "edit_job", jobId: "job", cwd: "/workspace", action: "disable" });
+    expect(observation()).toMatchObject({ incident: false, status: "disabled" });
   });
 
   it("preserves project scope and disabled jobs and rejects low-level bypass", () => {

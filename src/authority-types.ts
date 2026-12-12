@@ -19,6 +19,8 @@ export interface AuthorityJob extends ScheduledJob {
   executionCwd: string;
   cancelled?: boolean;
   manualRequested?: boolean;
+  recoveredFailuresDismissedThrough?: number;
+  skippedSlotsThrough?: string;
 }
 
 export interface RunFence {
@@ -40,6 +42,8 @@ export interface AuthorityRun extends RunFence {
   buildId: string;
   detail?: string;
   startedAt?: string;
+  bootIdentity?: string;
+  recoveredAfterReboot?: "interrupted" | "worker_error";
   handedOffAt?: string;
   endedAt?: string;
   uncertainty?: "executor_or_effect_unknown";
@@ -70,6 +74,7 @@ export const authorityJobSchema = Type.Object({
   target: Type.Union([Type.Literal("session"), Type.Literal("background")]),
   ownerSessionId: Type.Optional(text), executionCwd: text,
   cancelled: Type.Optional(Type.Boolean()), manualRequested: Type.Optional(Type.Boolean()),
+  recoveredFailuresDismissedThrough: Type.Optional(positive), skippedSlotsThrough: Type.Optional(iso),
   action: Type.Union([Type.Literal("prompt"), Type.Literal("shell"), Type.Literal("notify"), Type.Literal("message")]),
   command: optionalText,
   wakeOn: Type.Optional(Type.Union([Type.Literal("always"), Type.Literal("failure"), Type.Literal("success"), Type.Literal("never")])),
@@ -101,6 +106,8 @@ const runSchema = Type.Object({
   state: Type.Union([Type.Literal("claimed"), Type.Literal("started"), Type.Literal("completed"), Type.Literal("failed"), Type.Literal("interrupted")]),
   claimedAt: iso, updatedAt: iso, protocolVersion: Type.Union([Type.Literal(1), Type.Literal(AUTHORITY_PROTOCOL_VERSION)]), buildId: text,
   detail: optionalText,
+  bootIdentity: Type.Optional(Type.String({ pattern: "^[a-f0-9]{64}:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$" })),
+  recoveredAfterReboot: Type.Optional(Type.Union([Type.Literal("interrupted"), Type.Literal("worker_error")])),
   startedAt: Type.Optional(iso), handedOffAt: Type.Optional(iso), endedAt: Type.Optional(iso),
   uncertainty: Type.Optional(Type.Literal("executor_or_effect_unknown")),
   receipt: Type.Optional(applicationReceiptSchema), receiptInvalid: Type.Optional(Type.Boolean()),
@@ -117,8 +124,12 @@ export function requireText(value: string, label: string): void {
   if (typeof value !== "string" || !value.trim()) throw new AuthorityError("INVALID_REQUEST", `${label} must be nonempty`);
 }
 
+export function isAuthorityTimestamp(value: unknown): value is string {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}T/.test(value) && Number.isFinite(Date.parse(value));
+}
+
 export function requireTimestamp(value: string): void {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T/.test(value) || !Number.isFinite(Date.parse(value))) {
+  if (!isAuthorityTimestamp(value)) {
     throw new AuthorityError("INVALID_REQUEST", "Expected an ISO timestamp");
   }
 }
@@ -130,7 +141,9 @@ export function validateJob(value: unknown): asserts value is AuthorityJob {
       (job.target === "session" ? !job.ownerSessionId?.trim() : job.ownerSessionId !== undefined)) {
     throw new AuthorityError("INVALID_JOB", "Use an absolute workspace/project path and an owner only for session targets");
   }
-  for (const at of [job.createdAt, job.updatedAt, job.nextRunAt, job.lastRunAt]) if (at !== null) requireTimestamp(at);
+  for (const at of [job.createdAt, job.updatedAt, job.nextRunAt, job.lastRunAt, job.skippedSlotsThrough]) {
+    if (at !== null && at !== undefined) requireTimestamp(at);
+  }
   if (job.action === "shell" && (!job.command?.trim() || job.tier !== "mutate")) throw new AuthorityError("INVALID_JOB", "Shell jobs require a command and mutate tier");
 }
 
