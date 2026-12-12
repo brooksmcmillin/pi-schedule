@@ -45,31 +45,25 @@ jobs:
             exit 0
           fi
 
-          existing="$(
+          matching_pr_count() {
             gh api --method GET "repos/${GITHUB_REPOSITORY}/pulls" \
               -f state=open \
               -f base="${BASE_BRANCH}" \
               -f head="${upstream_owner}:${UPSTREAM_BRANCH}" \
               --jq 'length'
-          )"
+          }
 
+          existing="$(matching_pr_count)"
           if [[ "$existing" -gt 0 ]]; then
             echo "An upstream-sync pull request is already open."
             exit 0
           fi
 
-          upstream_tip="$(
-            gh api \
-              "repos/${UPSTREAM_REPOSITORY}/commits/${UPSTREAM_BRANCH}" \
-              --jq '.sha'
-          )"
           body="$(cat <<EOF
           Sync this fork with:
 
           - Repository: \`${UPSTREAM_REPOSITORY}\`
           - Branch: \`${UPSTREAM_BRANCH}\`
-          - Commit: \`${upstream_tip:0:12}\`
-          - Upstream-only commits: ${upstream_only}
 
           This pull request was created automatically.
           It will not be merged automatically.
@@ -82,4 +76,11 @@ jobs:
             -f base="${BASE_BRANCH}" \
             -f body="$body" \
             -F maintainer_can_modify=false \
-            --jq '.html_url'
+            --jq '.html_url' || {
+              create_status=$?
+              if existing="$(matching_pr_count)" && [[ "$existing" -gt 0 ]]; then
+                echo "Matching upstream-sync pull request is open."
+              else
+                exit "$create_status"
+              fi
+            }
