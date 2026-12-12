@@ -113,7 +113,12 @@ describe("visible terminating owner outcomes", () => {
     vi.stubEnv("PI_SCHEDULE_RECEIPT_PATH", path);
     let tool: any;
     try {
-      workerGuard({ registerTool: (value: unknown) => { tool = value; }, on: () => {} } as never);
+      const hooks = new Map<string, Function[]>();
+      workerGuard({ registerTool: (value: unknown) => { tool = value; }, on: (name: string, fn: Function) => hooks.set(name, [...hooks.get(name) ?? [], fn]) } as never);
+      const receipt = { version: 1, runId: "run", jobId: "job", application: "partial", notification: "failed" };
+      await expect(tool.execute("id", receipt, undefined, undefined, {})).rejects.toThrow(/scheduled run/);
+      for (const fn of hooks.get("before_agent_start") ?? []) await fn();
+      await expect(tool.execute("id", { ...receipt, jobId: "other" }, undefined, undefined, {})).rejects.toThrow(/scheduled run/);
       const result = await tool.execute("id", { version: 1, runId: "run", jobId: "job", application: "partial", notification: "failed",
         handoff: { summary: "PRIVATE REPORT", blocker: "PRIVATE BLOCKER", nextAction: "PRIVATE ACTION" } }, undefined, undefined, {});
       expect(result.terminate).toBe(true);

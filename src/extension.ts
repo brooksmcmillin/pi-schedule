@@ -7,6 +7,7 @@ import { registerScheduleTool } from "./tool.js";
 export default function piScheduleExtension(pi: ExtensionAPI): void {
   if (process.env["PI_SCHEDULE_WORKER_CHILD"] === "1") return;
   const client = new SchedulerClient();
-  new OwnerReceiver(pi, client.control).attach();
-  registerScheduleTool(pi, client);
+  const receiver = new OwnerReceiver(pi, client.control);
+  receiver.attach();
+  registerScheduleTool(pi, client, undefined, undefined, undefined, () => receiver.scheduledTurnActive());
 }

@@ -34,6 +34,20 @@ afterEach(async () => {
 });
 
 describe("dispatcher", () => {
+  it.each(["session", "background"] as const)("holds untrusted %s slots until the project is trusted", async (target) => {
+    const { dispatcher, execute } = fixture();
+    dispatcher.store.addJob(job({ scope: "project", projectPath: "/workspace", target, ...(target === "session" ? { ownerSessionId: "owner" } : {}) }));
+    const owner = dispatcher.request({ op: "register_owner", sessionId: "owner", cwd: "/workspace" }) as OwnerConnection;
+    dispatcher.scan();
+    expect(dispatcher.request({ op: "receive", owner, idle: true })).toBeNull();
+    expect(dispatcher.store.snapshot().runs).toHaveLength(0);
+    expect(execute).not.toHaveBeenCalled();
+    dispatcher.request({ op: "trust_project", cwd: "/workspace" });
+    dispatcher.scan();
+    if (target === "session") expect(dispatcher.request({ op: "receive", owner, idle: true })).toMatchObject({ forced: false });
+    else await vi.waitFor(() => expect(execute).toHaveBeenCalledOnce());
+    expect(dispatcher.store.snapshot().runs).toHaveLength(1);
+  });
   it("publishes health only after a successful scan with the injected clock", () => {
     let now = new Date(at);
     const { dispatcher, home } = fixture({ now: () => now });

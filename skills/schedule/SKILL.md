@@ -66,7 +66,9 @@ Two consequences shape every decision below:
 2. **Privilege is enforced structurally**, not just by wording. A fired turn
    literally cannot call the blocked tools (see the tier table). So pick the
    tier by what the task *actually needs to run*, not by vibe. Quiet shell /
-   notify / message fires never enter the privilege stack.
+   notify / message fires never arm the privilege fence. The fence covers
+   only the scheduled turn itself — calling `run_now` from an interactive
+   turn does not restrict that interactive turn.
 
 The single dispatcher scans background jobs every **30s**. Session clients poll
 only their exact-owner inbox while idle; they never scan or advance schedules.
@@ -78,7 +80,7 @@ Ambiguous started executions after restart require reconciliation, not replay.
 
 ```
 schedule
-  action: create | update | list | cancel | enable | disable | run_now | history
+  action: create | update | list | cancel | enable | disable | run_now | history | trust
   name          (create) short label
   kind          (create) prompt | shell | notify | message   (default prompt)
   prompt        (create) task/reminder text; optional shell follow-up
@@ -88,7 +90,7 @@ schedule
   timeoutMs     (shell) default 60000, max 600000
   once          (create) one-shot delay ("10m"/"30s"), then terminate (xor every/dailyAt)
   maxRuns       (create) cap deliveries (ok+error) before auto-disable
-  every         (create) "30m" | "2h" | "1d"   (xor with dailyAt/once)
+  every         (create) "30m" | "2h" | "1d" | "2h at 09:00" (anchored; xor with dailyAt/once)
   dailyAt       (create) "09:00" local time   (xor with every/once)
   target        session | background          (default: session; owner captured automatically)
   scope         global | project              (storage only; background defaults global)
@@ -151,16 +153,25 @@ A job that reaches its end state is **terminated** (`once` → one fire; `maxRun
 | Want | Use | Examples |
 |---|---|---|
 | Relative cadence / heartbeat | `every` | polls, health checks, heartbeats: `30m`, `2h`, `1d` |
+| Fixed grid on the clock (round hours, :30, …) | `every` + anchor | `every="2h at 09:00"` → 09:00, 11:00, 13:00… |
 | A specific wall-clock time | `dailyAt` | morning reviews, end-of-day reports: `09:00`, `17:30` |
 
-Rule of thumb: **polls → `every`; reports/reviews → `dailyAt`.** `dailyAt` is
-local timezone and DST-safe.
+Rule of thumb: **polls → `every`; clock-aligned intervals → `every … at HH:MM`;
+reports/reviews → `dailyAt`.** `dailyAt` is local timezone and DST-safe.
+
+**Anchored intervals:** plain `every` counts from creation (a job made at
+10:37 with `every="2h"` fires 12:37, 14:37…). Append `at HH:MM` (or
+`from HH:MM`) to pin the phase to a wall clock you choose; the first run is
+the next anchored tick, even if less than one interval away. Ticks step in
+fixed milliseconds like all intervals — on DST days the phase can shift an
+hour, so use `dailyAt` for DST-exact daily times.
 
 ### `scope` — storage, not execution
 
 Background jobs default to global scope with their creating workspace captured.
 Project jobs are explicitly registered with that workspace in the dispatcher;
-legacy `--project` file discovery is retired, not a required admission command.
+Automatic project jobs require `schedule action=trust` in the project, or an interactive project-job creation. Inspect registered jobs before granting trust. Manual `run_now` does not grant ongoing trust.
+Legacy `--project` file discovery is retired, not a required admission command.
 
 - **project** (default when `.pi/` exists in cwd): tied to this repo. Use for
   anything repo-specific (security review, deps, tests). Launch pi from the
@@ -173,8 +184,8 @@ legacy `--project` file discovery is retired, not a required admission command.
 
 | Tier | Tools blocked on the fired turn | Use when |
 |---|---|---|
-| **read_only** (default) | `edit`, `write`, **`bash`** | Read/search/analyze only — codebase retrieval, reading files, summarizing. **Cannot run shell commands.** |
-| **suggest** | `bash` | Drafting patches or proposals in-message (edits/writes allowed) but not executing shell, not committing. |
+| **read_only** (default) | All but known read tools, `schedule` reads, and the run-bound `schedule_outcome` receipt | Read/search/analyze only — codebase retrieval, reading files, summarizing. **Cannot run shell commands.** |
+| **suggest** | Shell/terminal execution, peer messaging, schedule mutations | Drafting patches or proposals in-message (edits/writes allowed) but not executing shell, not committing. |
 | **mutate** | none | The task must change files **or run shell** (`git`, `npm`, `gh`, scripts). This is the **only** tier that allows `bash`; use sparingly — it runs unattended. |
 
 > ⚠️ The biggest gotcha: a task that needs the **shell** (e.g. `npm outdated`,
@@ -283,7 +294,7 @@ schedule action=create name="standup-prep"
     through its Node/tsx launcher. It only requests the dispatcher; no local scanner
     or `--project` discovery fallback exists.
   - `schedule action=history id=<id>` shows durable run states and execution details
-    linking logs and `result.json`. A completed process is not application success.
+    linking logs and `result.json`. Owner handoff is not settlement. A completed process is not application success.
   - `schedule action=list` shows jobs, timing, run count and pending/due owner status,
     including manual requests for disabled jobs. Offline views are read-only.
 - **Privilege failures are silent-ish.** If a `read_only` job tries to run

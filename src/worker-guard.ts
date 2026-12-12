@@ -13,12 +13,14 @@ export default function workerGuard(pi: ExtensionAPI): void {
   const runId = process.env["PI_SCHEDULE_RUN_ID"];
   const jobId = process.env["PI_SCHEDULE_JOB_ID"];
   const path = process.env["PI_SCHEDULE_RECEIPT_PATH"];
+  let active = false;
+  pi.on("before_agent_start", () => { active = true; });
+  pi.on("agent_settled", () => { active = false; });
   if (runId && jobId && path) registerOutcomeTool(pi, (receipt) => {
-    if (!boundReceipt(receipt, runId, jobId)) throw new Error("Outcome does not belong to this scheduled run");
+    if (!active || !boundReceipt(receipt, runId, jobId)) throw new Error("Outcome does not belong to this scheduled run");
     writeFileSync(`${path}.tmp`, JSON.stringify(receipt) + "\n", { mode: 0o600 });
     renameSync(`${path}.tmp`, path);
   });
   const guard = new PrivilegeGuard();
-  guard.attach(pi);
-  pi.on("before_agent_start", () => { guard.enter(tier); });
+  guard.attach(pi, tier);
 }

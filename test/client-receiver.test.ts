@@ -39,6 +39,7 @@ async function fixture() {
     const hooks = new Map<string, Function[]>();
     const sendUserMessage = vi.fn((prompt: string) => {
       for (const hook of hooks.get("before_agent_start") ?? []) void hook({ prompt }, ctx);
+      for (const hook of hooks.get("message_start") ?? []) void hook({ message: { role: "user", content: prompt } }, ctx);
     }), sendMessage = vi.fn(), notify = vi.fn(), setStatus = vi.fn();
     const exec = vi.fn(async () => ({ code: 1, killed: false, stdout: "", stderr: "fixture failure" }));
     const tools = new Map<string, any>();
@@ -87,7 +88,10 @@ describe("dispatcher clients and owner receiver", () => {
     const tool = owner.tools.get("schedule_outcome");
     const receipt = { version: 1, runId: run.runId, jobId: job.id, application: "blocked_before_scan", notification: "failed" };
     await expect(tool.execute("id", { ...receipt, runId: "stale" }, undefined, undefined, owner.ctx)).rejects.toThrow(/current scheduled run/);
+    await expect(tool.execute("id", receipt, undefined, undefined, f.receiver("foreign").ctx)).rejects.toThrow(/current scheduled run/);
     await tool.execute("id", receipt, undefined, undefined, owner.ctx);
+    for (const hook of owner.hooks.get("message_start") ?? []) await hook({ message: { role: "user", content: "human takeover" } }, owner.ctx);
+    await expect(tool.execute("id", receipt, undefined, undefined, owner.ctx)).rejects.toThrow(/current scheduled run/);
     await owner.settle();
     expect(f.dispatcher.store.snapshot().runs[0]).toMatchObject({ state: "completed", receipt });
     expect(f.dispatcher.store.snapshot().jobs[0]?.job.lastSuccessfulCompletionAt).toBeUndefined();
@@ -145,7 +149,7 @@ describe("dispatcher clients and owner receiver", () => {
     owner.exec.mockImplementation(async () => { await paused; return { code: 1, killed: false, stdout: "", stderr: "fixture" }; });
     const running = owner.instance.poll(owner.ctx);
     await vi.waitFor(() => expect(owner.exec).toHaveBeenCalledOnce());
-    for (const hook of owner.hooks.get("before_agent_start") ?? []) await hook({ prompt: "unrelated human request" }, owner.ctx);
+    for (const hook of owner.hooks.get("message_start") ?? []) await hook({ message: { role: "user", content: "unrelated human request" } }, owner.ctx);
     await owner.settle(true);
     release(); await running;
     const run = f.dispatcher.store.snapshot().runs[0]!;
@@ -207,7 +211,6 @@ describe("dispatcher clients and owner receiver", () => {
   it.each(["read_only", "suggest", "mutate"] as const)("preserves %s privilege hooks for a dispatcher-delivered prompt", async (tier) => {
     const f = await fixture(); await f.create("prompt", tier); const owner = f.receiver();
     await owner.instance.poll(owner.ctx);
-    for (const hook of owner.hooks.get("before_agent_start") ?? []) await hook({}, owner.ctx);
     const result = await owner.hooks.get("tool_call")?.[0]?.({ toolName: "bash" }, owner.ctx);
     if (tier === "mutate") expect(result?.block).not.toBe(true);
     else expect(result).toMatchObject({ block: true });

@@ -51,6 +51,7 @@ async function processRead(home: string, operation = "snapshot", owner = "reader
 describe("AuthorityStore", () => {
   it.each([
     { type: "interval", everyMs: 3600000, every: "1h" },
+    { type: "interval", everyMs: 7200000, every: "2h", anchor: { hour: 9, minute: 0, at: "09:00" } },
     { type: "daily", hour: 9, minute: 30, at: "09:30" },
     { type: "once", delayMs: 30000, delay: "30s" },
   ] as const)("preserves complete definitions for $type and shell fields", (schedule) => {

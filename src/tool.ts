@@ -5,8 +5,8 @@
  * Job kinds (create.kind): prompt | shell | notify | message
  */
 
-import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { resolve } from "node:path";
 import { Type } from "typebox";
 import {
   ActionError,
@@ -30,6 +30,7 @@ import {
 import type { ScheduleRunner } from "./runner.js";
 import { routingError } from "./routing.js";
 import { StoreError, defaultScope, type ScheduleStore } from "./store.js";
+import { TrustStore } from "./trust.js";
 import type {
   CreateJobInput,
   MissedWindowPolicy,
@@ -40,6 +41,7 @@ import type {
 
 export interface ScheduleToolStore {
   readonly status?: string;
+  trustProject?(cwd: string): Promise<void>;
   create(input: CreateJobInput): ScheduledJob | Promise<ScheduledJob>;
   listForCwd(cwd: string): ScheduledJob[] | Promise<ScheduledJob[]>;
   get(id: string, cwd: string): ScheduledJob | undefined | Promise<ScheduledJob | undefined>;
@@ -49,6 +51,26 @@ export interface ScheduleToolStore {
   updatePrompt?(id: string, cwd: string, prompt: string): Promise<ScheduledJob>;
   runNow?(id: string, cwd: string, requesterSessionId?: string): Promise<unknown>;
   history?(id?: string, limit?: number): Promise<unknown>;
+}
+
+/**
+ * typebox-native string-enum schema builder.
+ *
+ * pi-ai's StringEnum switched to @earendil-works/pi-schema types in 1.6.0,
+ * which breaks typebox's Static inference inside Type.Object (affected
+ * properties degrade to unknown/{}). registerTool still expects a typebox
+ * TSchema, so we keep the same { type: "string", enum: [...] } wire shape
+ * that pi-ai's version emits (provider-compatible, no anyOf/const).
+ */
+function StringEnum<T extends readonly string[]>(
+  values: T,
+  options?: { description?: string },
+) {
+  return Type.Unsafe<T[number]>({
+    type: "string",
+    enum: [...values],
+    ...(options?.description !== undefined ? { description: options.description } : {}),
+  });
 }
 
 const ScheduleParams = Type.Object({
@@ -61,6 +83,7 @@ const ScheduleParams = Type.Object({
     "disable",
     "run_now",
     "history",
+    "trust",
   ] as const),
   name: Type.Optional(Type.String({ description: "Job name (create)" })),
   /**
@@ -108,7 +131,10 @@ const ScheduleParams = Type.Object({
     }),
   ),
   every: Type.Optional(
-    Type.String({ description: 'Interval, e.g. "30m", "2h", "1d" (create)' }),
+    Type.String({
+      description:
+        'Interval, e.g. "30m", "2h", "1d" — optionally anchored to a wall-clock phase: "2h at 09:00" ticks 09:00, 11:00, 13:00… (create)',
+    }),
   ),
   dailyAt: Type.Optional(
     Type.String({ description: 'Daily local time "HH:MM" (create)' }),
@@ -184,9 +210,15 @@ function textResult(text: string, details: Record<string, unknown> = {}) {
 export function registerScheduleTool(
   pi: ExtensionAPI,
   store: ScheduleToolStore,
-  runner?: Pick<ScheduleRunner, "fireDue">,
+  runner?: Pick<ScheduleRunner, "fireDue"> & Partial<Pick<ScheduleRunner, "scheduledTurnActive">>,
   ledger?: RunLedger,
+  trust: TrustStore = new TrustStore(store.pathsInfo().trustFile),
+  scheduledTurnActive = () => runner?.scheduledTurnActive?.() ?? true,
 ): void {
+  const grantTrust = async (cwd: string) => {
+    if (store.trustProject) await store.trustProject(cwd);
+    else trust.trust(cwd);
+  };
   const runLedger = ledger ?? new RunLedger(store.pathsInfo().runsFile);
 
   pi.registerTool({
@@ -194,13 +226,13 @@ export function registerScheduleTool(
     label: "Schedule",
     description:
       "Manage scheduled agent tasks and actions (reviews, polls, shell checks, reminders). " +
-      "Actions: create, update, list, cancel, enable, disable, run_now, history. " +
+      "Actions: create, update, list, cancel, enable, disable, run_now, history, trust. " +
       "Update accepts only id and nonempty prompt; preserves cadence, budget, ownership and history. " +
       "Create kind: prompt (default) | shell | notify | message. " +
-      'Schedules: every "30m"/"2h"/"1d" or dailyAt "09:00". ' +
+      'Schedules: every "30m"/"2h"/"1d" (or "2h at 09:00" for clock alignment) or dailyAt "09:00". ' +
       "Default target=session: follow-ups and keepalives run only in the creating session, never another chat. " +
       "Use target=background explicitly for independent jobs run by the external worker in fresh sessions. " +
-      "scope=global/project selects storage, NOT session affinity. Legacy jobs must be recreated. " +
+      "scope=global/project selects storage, NOT session affinity. Project auto-fire requires a trusted project (action=trust). Legacy jobs must be recreated. " +
       "Defaults: tier=read_only (shell→mutate), missedWindow=catch_up_one. See docs/BACKGROUND.md.",
     parameters: ScheduleParams,
 
@@ -210,11 +242,11 @@ export function registerScheduleTool(
       try {
         switch (params.action) {
           case "create":
-            return await handleCreate(store, params, cwd, ctx);
+            return await handleCreate(store, params, cwd, ctx, pi, scheduledTurnActive, grantTrust);
           case "update":
             return await handleUpdate(store, params, cwd);
           case "list":
-            return await handleList(store, cwd);
+            return await handleList(store, cwd, trust);
           case "cancel":
             return await handleCancel(store, params.id, cwd);
           case "enable":
@@ -229,6 +261,9 @@ export function registerScheduleTool(
               return textResult(JSON.stringify(result, null, 2), { history: result });
             }
             return handleHistory(runLedger, params.id, params.limit);
+          case "trust":
+            await grantTrust(cwd);
+            return textResult(`Trusted project ${resolve(cwd)}.`, { trusted: resolve(cwd) });
           default:
             return textResult(`Unknown action: ${String(params.action)}`, {
               error: "unknown_action",
@@ -271,6 +306,9 @@ async function handleCreate(
   },
   cwd: string,
   ctx: ExtensionContext,
+  pi: ExtensionAPI,
+  scheduledTurnActive: () => boolean,
+  grantTrust: (cwd: string) => Promise<void>,
 ) {
   if (!createLimiter.tryTake()) {
     return textResult(
@@ -282,6 +320,12 @@ async function handleCreate(
     return textResult('Error: "name" is required for create', {
       error: "name_required",
     });
+  }
+  if (params.name.trim().length > LIMITS.maxNameChars) {
+    return textResult(
+      `Error: name is too long (${params.name.trim().length} chars; max ${LIMITS.maxNameChars})`,
+      { error: "name_too_long" },
+    );
   }
 
   const normalized = normalizeCreateAction({
@@ -311,6 +355,7 @@ async function handleCreate(
     : (params.tier ?? DEFAULT_TIER);
   const maxRuns = normalizeMaxRuns(params.maxRuns);
 
+  const autoTrust = scope === "project" && !scheduledTurnActive();
   const job = await store.create({
     target,
     ownerSessionId,
@@ -331,10 +376,23 @@ async function handleCreate(
     tier,
   });
 
+  // Creating a job here is an explicit act in this project — trust it for
+  // auto-fire. Never auto-trust from a *scheduled* turn (a fired turn must
+  // not be able to unlock its own project's gate).
+  if (autoTrust) {
+    try { await grantTrust(cwd); }
+    catch (error) {
+      notifyHighPrivilegeCreate(pi, ctx, job);
+      return textResult(`Created job ${job.id}; project trust was not confirmed: ${String(error)}. Inspect the job and trust status before retrying.`, { job });
+    }
+  }
+
   const shellBits =
     job.action === "shell"
       ? `  command=${JSON.stringify(job.command)}  wakeOn=${job.wakeOn}`
       : "";
+
+  notifyHighPrivilegeCreate(pi, ctx, job);
 
   return textResult(
     [
@@ -346,6 +404,67 @@ async function handleCreate(
     ].join("\n"),
     { job },
   );
+}
+
+/**
+ * P3 persistence-amplification mitigation: creating a shell or mutate job is
+ * the highest-privilege act this tool offers — the job persists across
+ * sessions and fires unattended in its configured target. A
+ * prompt-injected turn could otherwise create one silently. Surface it to the
+ * human at *create* time (the fire-time notify comes after execution), on
+ * every channel available: UI notify, console, and a display-only session
+ * message. Never blocks — best-effort.
+ */
+function notifyHighPrivilegeCreate(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext | undefined,
+  job: ScheduledJob,
+): void {
+  const isShell = job.action === "shell";
+  const isMutate = job.tier === "mutate";
+  if (!isShell && !isMutate) return;
+
+  // The notice itself must survive a hostile name/command: control chars
+  // (incl. C1 8-bit CSI/OSC) could clear/reposition the terminal and conceal
+  // the very warning this mitigation exists to surface. Newlines collapse so
+  // the notice stays one line. JSON.stringify already escapes C0 in the
+  // command display; the extra pass catches C1.
+  const clean = (v: string): string =>
+    // eslint-disable-next-line no-control-regex
+    v
+      .replace(/[\u0000-\u001F\u007F\u0080-\u009F]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+
+  const where =
+    job.target === "background" ? "a fresh background session" : "its owning session";
+  const cmd = isShell
+    ? ` command=${clean(JSON.stringify(job.command))}`
+    : "";
+  const msg =
+    `[pi-schedule] created ${isShell ? "shell (runs as mutate)" : "prompt (tier=mutate)"} job "${clean(job.name)}" ` +
+    `— it will fire unattended in ${where}.${cmd} ` +
+    `If you did not expect this, cancel it: schedule action=cancel id=${job.id}`;
+
+  try {
+    if (ctx?.hasUI) ctx.ui.notify(msg, "warning");
+    else console.warn(msg);
+  } catch {
+    /* best-effort */
+  }
+  try {
+    pi.sendMessage?.(
+      {
+        customType: "pi-schedule",
+        content: msg,
+        display: true,
+        details: { jobId: job.id, kind: "create-notice", scope: job.scope, tier: job.tier },
+      },
+      { triggerTurn: false },
+    );
+  } catch {
+    /* best-effort */
+  }
 }
 
 async function handleUpdate(
@@ -369,7 +488,7 @@ async function handleUpdate(
   return textResult(`Updated prompt for job ${job.id} "${job.name}". Schedule and run history unchanged.`, { job });
 }
 
-async function handleList(store: ScheduleToolStore, cwd: string) {
+async function handleList(store: ScheduleToolStore, cwd: string, trust: TrustStore) {
   const jobs = await store.listForCwd(cwd);
   if (jobs.length === 0) {
     return textResult(
@@ -377,8 +496,23 @@ async function handleList(store: ScheduleToolStore, cwd: string) {
       { jobs: [] },
     );
   }
-  const body = [store.status ?? "Scheduled jobs:", ...jobs.map((j) => summarize(j))].join("\n");
-  return textResult(body, { jobs });
+  const untrusted = jobs.filter(
+    (j) => j.scope === "project" && !trust.isTrusted(j.projectPath ?? cwd),
+  );
+  const body = [
+    store.status ?? "Scheduled jobs:",
+    ...jobs.map((j) =>
+      summarize(j) +
+      (untrusted.some((u) => u.id === j.id) ? "\n  [untrusted-project — will not auto-fire; schedule action=trust]" : ""),
+    ),
+  ];
+  if (untrusted.length > 0) {
+    body.push(
+      `\n${untrusted.length} project job(s) are in an untrusted project: they never auto-fire. ` +
+        `Inspect registered jobs first, then run schedule action=trust to allow auto-fire.`,
+    );
+  }
+  return textResult(body.join("\n"), { jobs });
 }
 
 async function handleCancel(store: ScheduleToolStore, id: string | undefined, cwd: string) {
@@ -467,15 +601,23 @@ async function handleRunNow(
 
   const kind = updated.action ?? "prompt";
   switch (updated.lastStatus) {
-    case "ok":
+    case "ok": {
+      // Prompt (and shell-wake) deliveries start an agent turn; the job row
+      // does not record whether a shell job actually woke, so state the
+      // settle-flip only where it is certain: prompt kind.
+      const startsTurn = kind === "prompt";
       return textResult(
         `Delivered job ${updated.id} "${updated.name}" (kind=${kind}, tier=${updated.tier}).` +
           (updated.lastShell
             ? ` shell exit=${updated.lastShell.code}.`
             : "") +
+          (startsTurn
+            ? ` The scheduled turn runs as the next agent turn with tier=${updated.tier}; its history row flips delivered→ok once it settles.`
+            : "") +
           ` Check schedule action=history id=${updated.id}.`,
         { job: updated, status: "ok" },
       );
+    }
     case "locked":
       return textResult(
         `Job ${updated.id} "${updated.name}" is locked (already running). Not delivered.`,

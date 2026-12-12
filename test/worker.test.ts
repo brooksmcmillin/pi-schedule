@@ -74,6 +74,8 @@ describe("background executor and dispatcher trigger", () => {
     extension(pi); expect(handlers.size).toBe(0); expect(registerTool).not.toHaveBeenCalled();
     workerGuard(pi); handlers.get("before_agent_start")!();
     expect(await handlers.get("tool_call")!({ toolName: "bash" })).toMatchObject({ block: true });
+    await handlers.get("message_start")!({ message: { role: "user", content: "continuation" } });
+    expect(await handlers.get("tool_call")!({ toolName: "bash" })).toMatchObject({ block: true });
     expect(handlers.has("session_start")).toBe(false);
   });
 

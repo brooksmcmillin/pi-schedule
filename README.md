@@ -51,12 +51,13 @@ replacing—not supplementing—the upstream package entry.
 
 | Piece | Behavior |
 |-------|----------|
-| **Tool** | `schedule` — create / update / list / cancel / enable / disable / run_now / history |
+| **Tool** | `schedule` — create / update / list / cancel / enable / disable / run_now / history / trust |
 | **Kinds** | `prompt` (default) · `shell` · `notify` · `message` — what fires when due |
 | **Storage** | Private `~/.pi-schedule-authority/v1/authority.sqlite`; global/project scope is metadata |
 | **Syntax** | Intervals (`30m`, `2h`, `1d`) and daily wall-clock (`09:00`) |
 | **Fire** | One dispatcher scans background slots every 30s; exact-owner inboxes are polled while idle |
 | **Pending** | Busy/closed owners stay due; reconnect obeys missed-window policy, never substitutes another session |
+| **Trust** | Project-scope jobs only auto-fire in **trusted** projects (`schedule action=trust`); global scope is unaffected |
 | **Reliability** | Run ledger, single-flight locks, missed-window policy, privilege tiers, fire caps — see [docs/RELIABILITY.md](docs/RELIABILITY.md) |
 
 Only the dispatcher changes definitions, timing, claims and acknowledgments.
@@ -65,7 +66,7 @@ dispatcher offline, list/history read persisted state and mutations fail visibly
 
 **Compatibility:** owner execution completion requires Pi's `agent_settled` hook;
 there is no handoff-as-completion fallback. Reload clients and restart the
-dispatcher together for protocol v2. See [execution/application receipts](docs/OUTCOMES.md). On pi ≥ 0.84.1, privilege blocks also
+dispatcher together for protocol v3. Older clients and services are rejected before mutation; v1/v2 run history is preserved. See [execution/application receipts](docs/OUTCOMES.md). On pi ≥ 0.84.1, privilege blocks also
 *terminate* the scheduled turn early — a read-only/suggest job that attempts a
 mutating tool ends without a wasted follow-up model call (mixed read+mutate
 batches still report findings in text). On older pi the extra field is ignored
@@ -94,7 +95,7 @@ schedule
   timeoutMs?:     shell only — default 60000, max 600000
   once?:          one-shot relative delay ("10m" / "30s"), then terminate (xor every/dailyAt)
   maxRuns?:       max deliveries (ok+error) before auto-disable
-  every?:         "30m" | "2h" | "1d"   (xor dailyAt/once)
+  every?:         "30m" | "2h" | "1d" | "2h at 09:00"  (xor dailyAt/once)
   dailyAt?:       "09:00"               (xor every/once)
   target?:        "session" | "background" (default: session; owner captured)
   scope?:         "global" | "project"  (storage only; background defaults global)
@@ -136,12 +137,55 @@ reject the new operation, and offline clients never write authority state.
 
 Shell jobs always store `tier=mutate` (command runs outside the agent tool path). Prefer `wakeOn=failure` for CI polls so success is silent.
 
+**Never embed secrets in `command`.** The command is stored verbatim (it must re-run) and is visible in `list`; persisted shell *output* is automatically scrubbed of common credential shapes (`Bearer …`, `api_key=…`, `ghp_…`/`sk-…`/`AKIA…` tokens → `[REDACTED]`) before it lands in `schedules.json` or the session transcript — but redaction is pattern-based, not a guarantee. Use env vars or a credentials file instead.
+
 ### Lifecycle: `once` and `maxRuns`
 
 - **`once`** — fire one time after a relative delay (`once="10m"`, `once="30s"`), then auto-disable. Ideal for reminders and delayed follow-ups. `run_now` won't re-fire a terminated one-shot — recreate it.
 - **`maxRuns`** — cap a recurring job to N deliveries (counts ok + error; skips/locks don't count). After the cap, the job auto-disables with `terminated: maxRuns`. Re-enabling clears the flag and resumes counting.
 
 A terminated job is disabled and excluded from due scans. `list` shows `[off/terminated:once]` or `[…:maxRuns]`.
+
+### Anchored intervals (`every … at HH:MM`)
+
+Plain `every` intervals count from creation: a job made at 10:37 with `every="2h"` fires 12:37, 14:37, … — the phase is whatever the clock said when you created it.
+
+Anchoring fixes the phase to a wall-clock time you choose:
+
+- **`every="2h at 09:00"`** fires 09:00, 11:00, 13:00, … regardless of when the job was created.
+- **First run**: the *next* anchored tick, even if that is less than one full interval away (created 08:50 → first fire 09:00).
+- **Why**: polls and reviews that should land on round hours (or any fixed grid) no longer drift by an accidental creation-time offset.
+
+Notes:
+
+- `from` is accepted as a synonym: `every="5m from 09:07"` ticks 09:07, 09:12, …
+- Anchored ticks step in fixed milliseconds, like all intervals. On DST days the wall-clock phase can shift by an hour; use `dailyAt` when you need DST-exact daily times.
+- `every="1d at 09:00"` is valid but is just a fixed-step daily; `dailyAt="09:00"` is the better tool for that.
+
+### Privilege enforcement (strict read_only)
+
+The privilege fence covers exactly the **scheduled turn**: it arms when the
+fired `[scheduled-task]` prompt becomes the active user message and stands
+down when that agent run settles (or a user message takes over). The calling
+interactive turn is never fenced — a mid-turn `run_now` no longer blocks the
+caller's own `bash`/`edit`/`write`.
+
+While a scheduled `read_only` turn is active, only a **known-read allowlist**
+of tools may run (`read`, `grep`, `web_search`, semantic search, display, and
+read-only terminal inspection — `terminal_read`/`terminal_list`/
+`terminal_wait`).
+Everything else — `bash`/`edit`/`write`, terminal *exec/write* tools
+(`terminal_exec`, `terminal_tools`, …), the `mcp` gateway,
+peer messaging, and any unknown tool — fails closed. This closes the gap
+where non-core mutating tools (e.g. `terminal_exec`) bypassed the old core
+blocklist. The run-bound `schedule_outcome` receipt is also allowed.
+`suggest` blocks exec surfaces (`bash`, `terminal_*` including the
+`terminal_tools` loader) and peer messaging but keeps drafting tools open;
+`mutate` blocks nothing.
+
+### Run history closes the loop
+
+Session history records prompt handoff before settlement. Only the exact owner can acknowledge completion; application success and notification status require a run-bound receipt.
 
 ### Examples
 
@@ -152,6 +196,10 @@ A terminated job is disabled and excluded from due scans. `list` shows `[off/ter
 schedule action=create name="security-review"
   prompt="Review the code under src/ for security issues (injection, auth bypass, exposed secrets). Summarize findings with file:line. If none, say 'No findings'."
   dailyAt="09:00" target="background" tier="read_only"
+
+# Hourly review on the hour — anchored, not drifting from creation time.
+schedule action=create name="hourly-heartbeat" kind="notify"
+  prompt="Hour checkpoint." every="1h at 00:00"
 
 # Direct shell poll — no agent turn on green; wake only on failure.
 schedule action=create name="ci-poll" kind="shell"
@@ -220,9 +268,23 @@ jobId: …
   dispatcher.sqlite      # Process-lifetime singleton lock.
   control.sock
   results/<runId>/       # Fresh background transcript/output/result metadata.
+~/.pi-schedule/trusted.json  # Project auto-fire consent.
 
 # Legacy ~/.pi-schedule/ and <project>/.pi/schedule.json are not scanned.
 ```
+
+## Project trust
+
+Project definitions may include shell jobs or mutate-tier prompts. The dispatcher never scans project files, and **registered project jobs only
+auto-fire when the project root is trusted** (`~/.pi-schedule/trusted.json`):
+
+- Due automatic jobs in an untrusted project stay pending, without consuming their slots.
+- Trust a project explicitly with `schedule action=trust` (after inspecting
+  its registered jobs), or implicitly by creating a project-scope job
+  there in an interactive turn.
+- `run_now` always bypasses the gate — it is an explicit action carrying the
+  privilege of its calling context.
+- Global-scope jobs are unaffected.
 
 ## Reliability
 

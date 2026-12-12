@@ -101,7 +101,7 @@ it does not rerun the ambiguous slot. These confirmations are attestations, not
 liveness probes or a same-UID security boundary. Never supply them from elapsed
 time or a missing acknowledgment. Old generations still cannot alter current work.
 
-Protocol v2 rejects v1 clients before mutation, because a v1 receiver acknowledges
+Protocol v3 also rejects v2 clients before mutation so old receivers cannot execute without the strict fence. Restart the dispatcher and reload clients together. Protocol v2 introduced rejection of v1 clients before mutation, because a v1 receiver acknowledges
 handoff as completion. Reload clients and restart dispatcher together. Schema v1
 continues reading old run rows (with protocol v1 provenance) without inventing new
 evidence. No live migration, installation or policy change is performed here.

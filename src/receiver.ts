@@ -23,21 +23,21 @@ export class OwnerReceiver {
     this.runner = new ScheduleRunner({ pi, store: new ScheduleStore(), privilege: this.privilege });
   }
 
+  scheduledTurnActive(): boolean { return this.privilege.fenceActive(); }
+
   attach(): void {
     this.privilege.attach(this.pi);
     registerOutcomeTool(this.pi, (receipt, ctx) => {
       const pending = this.pending;
-      if (!pending?.agentStarted || ctx.sessionManager.getSessionId() !== pending.owner.sessionId || ctx.cwd !== pending.owner.cwd ||
+      if (!this.scheduledTurnActive() || !pending?.agentStarted || ctx.sessionManager.getSessionId() !== pending.owner.sessionId || ctx.cwd !== pending.owner.cwd ||
           !boundReceipt(receipt, pending.delivery.fence.runId, pending.delivery.job.id)) {
         throw new Error("Outcome does not belong to the current scheduled run/session");
       }
       pending.receipt = receipt;
     }, true);
-    this.pi.on("before_agent_start", (event) => {
+    this.pi.on("message_start", (event) => {
       const pending = this.pending;
-      if (!pending) return;
-      const { runId, jobId } = pending.delivery.fence;
-      if (event.prompt?.startsWith(`[scheduled-task]\nrunId: ${runId}\njobId: ${jobId}\n`)) {
+      if (event.message.role === "user" && pending && this.privilege.fenceActive()) {
         pending.agentStarted = true;
         pending.settled = false;
         pending.failed = false;

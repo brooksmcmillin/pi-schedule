@@ -15,10 +15,12 @@ import { AuthorityError, requireText, type AuthorityJob, type AuthorityRun, type
 import { CreateRateLimiter, decideDue, idempotencyKeyFor, LIMITS, nextAfter } from "./policy.js";
 import { ScheduleRunner, TICK_MS } from "./runner.js";
 import { routingError } from "./routing.js";
-import { ScheduleStore, newJobId } from "./store.js";
+import { ScheduleStore, defaultPaths, newJobId } from "./store.js";
 import { computeNextRunAt } from "./schedule.js";
 import { createPromptExecutor, runProcess } from "./worker.js";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+
+import { TrustStore } from "./trust.js";
 
 export interface OwnerConnection { sessionId: string; cwd: string; generation: string }
 export interface Delivery { job: AuthorityJob; fence: RunFence; forced: boolean }
@@ -39,6 +41,7 @@ const fenceFor = ({ storeId, jobId, slotId, runId, generation, ownerId }: RunFen
 export class Dispatcher {
   readonly store: AuthorityStore;
   private readonly home: string;
+  private readonly trust: TrustStore;
   private readonly now: () => Date;
   private readonly id = randomUUID();
   private readonly owners = new Map<string, OwnerConnection>();
@@ -54,6 +57,7 @@ export class Dispatcher {
 
   constructor(private readonly options: DispatcherOptions = {}) {
     this.home = options.home ?? homedir();
+    this.trust = new TrustStore(defaultPaths(this.home).trustFile);
     this.now = options.now ?? (() => new Date());
     this.store = new AuthorityStore(this.home);
     const runner = new ScheduleRunner({
@@ -144,6 +148,10 @@ export class Dispatcher {
         if (maintenance) this.store.pause(maintenance.id, "active");
         return { maintenance: this.store.maintenance() };
       }
+      case "trust_project":
+        if (!isAbsolute(request.cwd)) throw new AuthorityError("INVALID_PROJECT", "Trust requires an absolute project path");
+        this.trust.trust(request.cwd);
+        return { trusted: request.cwd };
       case "create_job": {
         const definition = request.definition;
         const count = this.store.snapshot().jobs.filter(({ job }) => !job.cancelled && job.scope === definition.scope &&
@@ -285,6 +293,7 @@ export class Dispatcher {
     if (job.cancelled || (!job.enabled && !job.manualRequested) || job.terminated || (!job.manualRequested && Date.parse(job.nextRunAt) > at.getTime())) return;
     if (this.store.snapshot().runs.some((run) => run.jobId === job.id && active(run))) return;
     const forced = Boolean(job.manualRequested);
+    if (!forced && job.scope === "project" && (!job.projectPath || !this.trust.isTrusted(job.projectPath))) return;
     if (!forced && decideDue(job, at, this.options.tickMs ?? TICK_MS).action === "skip") {
       this.store.updateJob(job.id, (entry) => {
         entry.nextRunAt = nextAfter(entry.schedule, at).toISOString();
