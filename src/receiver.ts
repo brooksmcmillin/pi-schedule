@@ -33,6 +33,7 @@ export class OwnerReceiver {
           !boundReceipt(receipt, pending.delivery.fence.runId, pending.delivery.job.id)) {
         throw new Error("Outcome does not belong to the current scheduled run/session");
       }
+      if (pending.receipt) throw new Error("Outcome already recorded for current scheduled run");
       pending.receipt = receipt;
     }, true);
     this.pi.on("message_start", (event) => {
