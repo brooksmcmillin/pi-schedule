@@ -12,13 +12,22 @@ import workerGuard from "../src/worker-guard.js";
 // Real session/tool/rendering and socket/store boundaries; only the model is scripted.
 describe("visible terminating owner outcomes", () => {
   it.each([
-    ["partial", "sent", "One check remains", "Fixture input missing", "Supply the fixture input"],
+    ["partial", "sent", "One check remains", "Fixture input missing", "Supply the fixture input", true],
+    ["no_candidates", "not_required", "Lease unchanged", "none", "Wait", true],
+    ["succeeded", "not_required", "Lease renewed", "none", "Wait", true],
+    ["succeeded", "not_required", "Lease renewed", "Review needed", "Review", true],
+    ["succeeded", "not_required", "No work summary provided.", "none", "Inspect", true],
+    ["succeeded", "not_required", "Paused", "none", "Resume", true, true],
+    ["partial", "not_required", "Checks passed", "Release uncertain", "Review PR", false, false, true],
+    ["succeeded", "failed", "Lease renewed", "none", "Check delivery", true],
+    ["succeeded", "unverified", "Lease renewed", "none", "Check delivery", true],
+    ["succeeded", "not_required", "Task ready for review\n".repeat(20).trim(), "none", "Review all PRs"],
     ["blocked_before_scan", "not_required", "Scan not started", "Needs owner authorization", "Obtain authorization"],
     ["succeeded", "not_required", "Fixture checks complete", "none", "No further action"],
     ["succeeded", "failed", "Fixture checks complete", "Notification rejected", "Inspect notification failure before retry"],
     ["unverified", "unverified", "No work summary provided.", "Not provided.", "Not provided; inspect this run before continuing."],
     ["failed", "unverified", "No work summary provided.", "Not provided.", "Not provided; inspect this run before continuing."],
-  ])("retains %s/%s handoff without a post-tool model turn", async (application, notification, summary, blocker, nextAction) => {
+  ])("retains %s/%s handoff without a post-tool model turn", async (application, notification, summary, blocker, nextAction, routine = false, pauseAfterRun = false, appendFails = false) => {
     const network = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Network forbidden in unpaid fixture"));
     const home = mkdtempSync(join(tmpdir(), "pi-visible-outcome-"));
     let receiver: OwnerReceiver | undefined;
@@ -30,6 +39,7 @@ describe("visible terminating owner outcomes", () => {
       noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
       extensionFactories: [(pi) => {
         pi.on("input", () => ({ action: "handled" })); // User-input interception must not consume typed scheduler deliveries.
+        if (appendFails) vi.spyOn(pi, "appendEntry").mockImplementation(() => { throw new Error("write failed"); });
         receiver = new OwnerReceiver(pi, new SchedulerClient(home).control, 60000);
         receiver.attach();
         pi.on("session_start", (_event, context) => { ctx = context; });
@@ -44,7 +54,16 @@ describe("visible terminating owner outcomes", () => {
     });
     try {
       await dispatcher.start();
-      await session.bindExtensions({});
+      initTheme("dark");
+      const mode = appendFails || routine || summary.length > 300 ? "tui" : "rpc";
+      const liveCards: string[] = [];
+      session.subscribe(event => {
+        if (event.type !== "entry_appended" || event.entry.type !== "custom" || event.entry.customType !== "pi-schedule-handoff") return;
+        const render = session.extensionRunner.getEntryRenderer(event.entry.customType)!;
+        liveCards.push(render(event.entry, { expanded: false } as never, ctx!.ui.theme)!.render(100).join("\n"));
+      });
+      await session.bindExtensions({ mode, uiContext: { ...session.extensionRunner.createContext().ui } });
+      expect(ctx!.hasUI).toBe(true);
       const client = new SchedulerClient(home);
       const job = await client.create({ name: "synthetic visible handoff", prompt: "Run the synthetic fixture only",
         action: "prompt", target: "session", ownerSessionId: manager.getSessionId(), executionCwd: home,
@@ -55,9 +74,12 @@ describe("visible terminating owner outcomes", () => {
         const run = dispatcher.store.snapshot().runs[0]!;
         const message = { role: "assistant", api: "anthropic-messages", provider: "anthropic", model: "claude-sonnet-4-5",
           content: [{ type: "toolCall", id: "outcome-call", name: "schedule_outcome", arguments: {
-            version: 1, runId: run.runId, jobId: job.id, application, notification,
+            version: 1, runId: run.runId, jobId: job.id, application, notification, pauseAfterRun,
             ...(application === "unverified" ? {} : { handoff: application === "failed"
-              ? { summary: " \n\t", blocker: "\t ", nextAction: "\n " } : { summary, blocker, nextAction } }),
+              ? { summary: " \n\t", blocker: "\t ", nextAction: "\n " } : {
+                summary: `\x1b[8m${summary.startsWith("No work summary") ? "\x9b8m\x9b0m\x9d0;title\x9c" : summary}\x1b[0m`,
+                blocker: `\r${blocker}\r`, nextAction: `\x1b[8m${nextAction}\x1b[0m`, routine,
+              } }),
           } }], stopReason: "toolUse", timestamp: Date.now(),
           usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
             cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
@@ -73,17 +95,41 @@ describe("visible terminating owner outcomes", () => {
       expect(session.messages).toContainEqual(expect.objectContaining({ role: "custom", customType: "pi-schedule-delivery", details: { runId: dispatcher.store.snapshot().runs[0]!.runId } }));
       const result = session.messages.find((message) => message.role === "toolResult");
       expect(result).toMatchObject({ toolName: "schedule_outcome", isError: false });
-      const persisted = SessionManager.open(manager.getSessionFile()!).buildSessionContext().messages;
+      const reopened = SessionManager.open(manager.getSessionFile()!);
+      const persisted = reopened.buildSessionContext().messages;
+      const cards = reopened.getBranch().filter(entry => entry.type === "custom" && entry.customType === "pi-schedule-handoff");
+      const quiet = nextAction === "Wait";
+      expect(cards).toHaveLength(quiet || appendFails ? 0 : 1);
+      expect(liveCards).toHaveLength(cards.length);
+      if (!quiet && !appendFails) expect(liveCards[0]).toContain(nextAction);
+      if (routine && !quiet) expect(liveCards[0]).toContain("needs attention");
+      expect(persisted).not.toContainEqual(expect.objectContaining({ customType: "pi-schedule-handoff" }));
       const restored = persisted.find((message) => message.role === "toolResult");
       expect(restored).toMatchObject({ content: result!.content, details: result!.details, isError: false });
-      initTheme("dark");
+      if (cards[0]?.type === "custom") {
+        expect(JSON.stringify(cards[0].data)).not.toMatch(/\\u001b|\\r/);
+        const render = session.extensionRunner.getEntryRenderer("pi-schedule-handoff")!;
+        const card = render(cards[0], { expanded: false } as never, ctx!.ui.theme)!;
+        for (const width of [40, 100]) {
+          const visible = card.render(width).join("").replace(/\u001b\[[0-9;]*m/g, "").replace(/\s/g, "");
+          for (const value of [application, summary, blocker, nextAction, notification]) {
+            expect(visible).toContain(value.replace(/\s/g, ""));
+          }
+        }
+      }
       const definition = session.getToolDefinition("schedule_outcome");
       const row = new ToolExecutionComponent("schedule_outcome", "outcome-call", {}, {}, definition,
         { requestRender: () => {} } as never, home);
       row.updateResult(restored as never);
-      // Exercise Pi's real default collapsed rendering, not just the prompt or raw receipt.
+      // RPC has a UI adapter but may only consume the tool result.
       for (const width of [40, 100]) {
         const visible = row.render(width).join("\n").replace(/\u001b\[[0-9;]*m/g, "");
+        if (appendFails) expect(visible).toContain("Card unavailable");
+        if (mode === "tui" && !appendFails) {
+          expect(visible).toContain(quiet ? "Routine update" : "Scheduled outcome");
+          expect(visible).not.toContain("Summary:");
+          continue;
+        }
         // Wrapping may split words, so compare after removing presentation whitespace.
         for (const text of [application, summary, blocker, nextAction, `External notification: ${notification}`, "not a chat reply"]) {
           expect(visible.replace(/\s/g, "")).toContain(text.replace(/\s/g, ""));
@@ -93,6 +139,8 @@ describe("visible terminating owner outcomes", () => {
       expect(run.receipt).toMatchObject({ application, notification, runId: run.runId, jobId: job.id });
       expect(run.receipt).not.toHaveProperty("handoff");
       await receiver!.poll(ctx!);
+      expect(SessionManager.open(manager.getSessionFile()!).getBranch().filter(entry =>
+        entry.type === "custom" && entry.customType === "pi-schedule-handoff")).toEqual(cards);
       expect(dispatcher.store.snapshot().runs).toHaveLength(1);
       expect(dispatcher.store.snapshot().jobs[0]?.job.runCount).toBe(1);
       expect(network).not.toHaveBeenCalled();

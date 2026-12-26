@@ -92,6 +92,9 @@ describe("dispatcher clients and owner receiver", () => {
     await expect(tool.execute("id", { ...receipt, runId: "stale" }, undefined, undefined, owner.ctx)).rejects.toThrow(/current scheduled run/);
     await expect(tool.execute("id", receipt, undefined, undefined, f.receiver("foreign").ctx)).rejects.toThrow(/current scheduled run/);
     await tool.execute("id", receipt, undefined, undefined, owner.ctx);
+    await expect(tool.execute("duplicate", { ...receipt, application: "succeeded", notification: "not_required",
+      handoff: { summary: "Renewed", blocker: "none", nextAction: "Wait", routine: true } },
+      undefined, undefined, owner.ctx)).rejects.toThrow(/already recorded/);
     for (const hook of owner.hooks.get("message_start") ?? []) await hook({ message: { role: "user", content: "human takeover" } }, owner.ctx);
     await expect(tool.execute("id", receipt, undefined, undefined, owner.ctx)).rejects.toThrow(/current scheduled run/);
     await owner.settle();

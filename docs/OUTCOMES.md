@@ -52,8 +52,11 @@ For owner-session work, include a bounded, sanitized `handoff` alongside the rec
 {"version":1,"runId":"<current run UUID>","jobId":"<current job ID>","application":"partial","notification":"sent","handoff":{"summary":"Two fixture checks passed; one remains.","blocker":"Required fixture input is missing.","nextAction":"Supply the input, then finish the remaining check."}}
 ```
 
-The tool renders the reported application outcome, work summary, blocker and next
-action in its normal visible result before terminating. `notification=sent`
+The owner TUI displays a persistent card with the outcome, summary (up to 2,000
+characters), blocker and next action without another model turn. For unchanged
+housekeeping only, set `handoff.routine=true` to keep the receipt compact. This
+never suppresses failures, blockers, pause requests or notification issues.
+Do not mark a final assignment report routine. `notification=sent`
 means an external notification, **not a chat reply**. A successful application
 with a failed notification remains `application=succeeded, notification=failed`;
 name the notification failure and the actual next action in the handoff. For
@@ -62,7 +65,7 @@ successful work with nothing pending, use `blocker="none"` and
 not provided, never inferred as success or absence of a blocker.
 
 Only the strict receipt enters general scheduler history. Handoff text stays in
-the owner session's tool-result transcript; it is not an independent certification
+the owner session transcript; it is not an independent certification
 or proof of later dispatcher acknowledgement. Background tools keep their bounded
 receipt-only output and discard any supplied handoff rather than copying private
 report contents into output/history. Keep detailed reports in private artifacts.

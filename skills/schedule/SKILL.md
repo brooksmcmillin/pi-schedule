@@ -305,7 +305,9 @@ schedule action=create name="standup-prep"
   Don't leave noisy jobs running.
 - **Visible owner closeout:** `schedule_outcome` ends the turn. Include a sanitized
   `handoff={summary,blocker,nextAction}` (use `blocker="none"` when appropriate).
-  Its visible tool result is the final chat handoff; do not assume a later reply.
+  The owner card is the final handoff; do not assume a later reply. Set
+  `handoff.routine=true` only for unchanged housekeeping such as lease renewals,
+  never for material changes or a final assignment report.
   `notification=sent` means external delivery, not a chat reply. Background reports
   stay private; do not copy them into handoffs. See [outcome examples](../../docs/OUTCOMES.md#visible-owner-session-closeout).
 - **Pause from an active run:** ordinary disable/cancel rejects active executors.
