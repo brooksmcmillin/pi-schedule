@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Inherited Git variables (e.g. from hooks) would override the new worktree.
+unset $(git rev-parse --local-env-vars)
+cd "$(dirname "$0")/.."
+
+if [[ $# != 1 || ! $1 =~ ^[0-9a-f]{40}$ ]]; then
+	echo 'Usage: scripts/prepare-upstream-sync <full upstream master SHA>' >&2
+	exit 2
+fi
+upstream=$1
+fork_branch=installed-v0.3.6
+check_remote() {
+	local url
+	url=$(git config --get "remote.$1.url" || true)
+	case ${url%.git} in
+		"https://github.com/$2"|"git@github.com:$2") ;;
+		*) echo "Expected remote $1 to be github.com/$2; see docs/fork-maintenance.md" >&2; exit 1 ;;
+	esac
+}
+check_remote origin brooksmcmillin/pi-schedule
+check_remote upstream pungggi/pi-schedule
+git fetch --no-tags --no-write-fetch-head origin "+refs/heads/$fork_branch:refs/remotes/origin/$fork_branch"
+git fetch --no-tags --no-write-fetch-head upstream "+refs/heads/master:refs/remotes/upstream/master"
+fork=$(git rev-parse "refs/remotes/origin/$fork_branch")
+if [[ $(git rev-parse refs/remotes/upstream/master) != "$upstream" ]]; then
+	echo 'Upstream master does not match the requested SHA. Recheck the sync PR.' >&2
+	exit 1
+fi
+base=$(git merge-base "$fork" "$upstream")
+if [[ $base == "$upstream" ]]; then
+	echo 'Fork already contains this upstream commit.'
+	exit 0
+fi
+
+export LC_ALL=C
+echo "Fork $fork; upstream $upstream; merge base $base"
+echo 'Incoming changes:'
+git diff --no-renames --name-status "$base" "$upstream"
+echo 'Paths changed on both sides:'
+comm -12 <(git diff --no-renames --name-only "$base" "$fork" | sort) \
+	<(git diff --no-renames --name-only "$base" "$upstream" | sort)
+echo 'Review before running imported code:'
+git diff --no-renames --name-status "$base" "$upstream" -- \
+	.github scripts skills package.json package-lock.json .npmrc
+echo 'Upstream scheduling code the fork bypasses or replaces (port fixes by hand):'
+git diff --no-renames --name-status "$base" "$upstream" -- \
+	src/extension.ts src/runner.ts src/store.ts src/lock.ts src/ledger.ts
+
+name=upstream-${upstream:0:12}
+path=$HOME/.worktrees/brooksmcmillin/pi-schedule/$name
+if [[ -e $path || -L $path ]] || git show-ref --verify --quiet "refs/heads/sync/$name"; then
+	echo "Inspect existing $path or branch sync/$name; refusing reuse." >&2
+	exit 1
+fi
+git worktree add --no-track -b "sync/$name" "$path" "$fork"
+echo "Continue in $path, even if the merge conflicts. Nothing is committed yet."
+git -C "$path" merge --no-ff --no-commit "$upstream"

@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 const roots: string[] = [];
 function fixture() { const home = mkdtempSync(join(tmpdir(), "pi-install-%-$-")); roots.push(home); return { home, env: { ...process.env, HOME: home, PI_SCHEDULE_PI: process.execPath } }; }
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { force: true, recursive: true }); });
-describe("dispatcher installer (generation only)", () => {
+describe.skipIf(process.platform !== "linux")("dispatcher installer (generation only)", () => {
   it("dry-runs a restartable absolute-path service, not a worker timer, without touching systemd", () => {
     const { home, env } = fixture();
     const result = JSON.parse(execFileSync(process.execPath, ["docs/install-worker.mjs", "--dry-run"], { env, encoding: "utf8" }));

@@ -7,4 +7,5 @@ coverage/
 .DS_Store
 
 # manual smoke scripts (not shipped)
-/scripts/
+/scripts/*
+!/scripts/*-upstream-sync
