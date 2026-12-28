@@ -50,7 +50,8 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(root, { force: true, recursive: true }));
 
-describe("upstream sync scripts", () => {
+// Each test runs many Git processes, which can exceed the default 5s under full-suite load.
+describe("upstream sync scripts", { timeout: 30_000 }, () => {
   it("prepares and validates a clean merge without committing", () => {
     const forkHead = commit(fork, "fork-only", "fork\n");
     const sha = commit(upstream, "incoming", "new\n");
