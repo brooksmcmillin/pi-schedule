@@ -46,6 +46,7 @@ See [dispatcher operation](docs/DISPATCHER.md), [background semantics](docs/BACK
 and the [independent receipt watchdog](docs/WATCHDOG.md) for missed-start/completion alerts.
 Install this fork with `pi install git:github.com/brooksmcmillin/pi-schedule@<ref>`,
 replacing—not supplementing—the upstream package entry.
+To bring in upstream changes, follow the [sync guide](docs/fork-maintenance.md).
 
 ## How it works
 

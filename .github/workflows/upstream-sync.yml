@@ -67,6 +67,7 @@ jobs:
 
           This pull request was created automatically.
           It will not be merged automatically.
+          See [the sync guide](https://github.com/${GITHUB_REPOSITORY}/blob/${BASE_BRANCH}/docs/fork-maintenance.md).
           EOF
           )"
 

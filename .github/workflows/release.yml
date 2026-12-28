@@ -29,6 +29,8 @@ permissions:
 
 jobs:
   publish:
+    # Forks inherit this workflow; only upstream owns the npm package.
+    if: github.repository == 'pungggi/pi-schedule'
     runs-on: ubuntu-latest
     permissions:
       contents: read

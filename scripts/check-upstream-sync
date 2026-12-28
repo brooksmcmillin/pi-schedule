@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+unset $(git rev-parse --local-env-vars)
+cd "$(dirname "$0")/.."
+
+if [[ $# != 1 || ! $1 =~ ^[0-9a-f]{40}$ ]]; then
+	echo 'Usage: scripts/check-upstream-sync <full upstream master SHA>' >&2
+	exit 2
+fi
+if [[ $(git rev-parse --verify -q MERGE_HEAD || true) != "$1" ]] &&
+	! git merge-base --is-ancestor "$1" HEAD; then
+	echo 'Expected the upstream commit as MERGE_HEAD or in HEAD history.' >&2
+	exit 1
+fi
+# Tests read the working tree, so it must match what will be committed.
+check_staged() {
+	if ! git diff --quiet || [[ -n $(git ls-files --others --exclude-standard) ]]; then
+		echo 'Resolve and stage (or remove) these before validating:' >&2
+		git status --short >&2
+		exit 1
+	fi
+	git diff --cached --check
+}
+check_staged
+echo 'Fork changes relative to upstream:'
+git diff --cached --no-renames --stat "$1"
+npm run check
+check_staged
+[[ $(uname) == Linux ]] || echo 'Linux-only tests were skipped; rely on PR CI for them.'
