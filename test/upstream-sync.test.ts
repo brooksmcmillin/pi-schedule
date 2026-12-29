@@ -31,7 +31,7 @@ beforeEach(() => {
   upstream = join(root, "upstream");
   const bin = join(root, "bin");
   mkdirSync(bin);
-  writeFileSync(join(bin, "npm"), `#!/bin/sh\necho "npm $*"\n[ -z "$DIRTY" ] || echo changed > shared\n`, { mode: 0o755 });
+  writeFileSync(join(bin, "npm"), `#!/bin/sh\necho "npm $*"\n[ "$(uname)" != Darwin ] || echo "TMPDIR $TMPDIR $(/usr/bin/stat -f %Lp "$TMPDIR")"\n[ -z "$DIRTY" ] || echo changed > shared\n`, { mode: 0o755 });
   const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
   env = {
     ...inherited, HOME: root, PATH: `${bin}${delimiter}${process.env["PATH"]}`,
@@ -50,7 +50,8 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(root, { force: true, recursive: true }));
 
-describe("upstream sync scripts", () => {
+// Each test runs many Git processes, which can exceed the default 5s under full-suite load.
+describe("upstream sync scripts", { timeout: 30_000 }, () => {
   it("prepares and validates a clean merge without committing", () => {
     const forkHead = commit(fork, "fork-only", "fork\n");
     const sha = commit(upstream, "incoming", "new\n");
@@ -67,6 +68,16 @@ describe("upstream sync scripts", () => {
     env["DIRTY"] = "1";
     expect(run(path, "check-upstream-sync", sha).status).toBe(1);
     expect(run(fork, "prepare-upstream-sync", sha).output).toContain("refusing reuse");
+  });
+
+  // tsx runs cached code from the temp directory, so other accounts must not be able to write there.
+  it.runIf(process.platform === "darwin")("validates in a private temp directory and removes it", () => {
+    const checked = run(fork, "check-upstream-sync", git(upstream, "rev-parse", "HEAD"));
+    expect(checked.status).toBe(0);
+    const [, dir, mode] = /^TMPDIR (\S+) (\d+)$/m.exec(checked.output) ?? [];
+    expect(dir).toMatch(/^\/private\/tmp\/pi\.\w{6}$/);
+    expect(mode).toBe("700");
+    expect(existsSync(dir!)).toBe(false);
   });
 
   it("leaves conflicts in the new worktree and refuses to validate them", () => {

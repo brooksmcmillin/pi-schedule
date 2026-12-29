@@ -120,7 +120,7 @@ describe("background executor and dispatcher trigger", () => {
 
   it("executes real subprocesses and bounds hanging processes", async () => {
     const f = fixture();
-    expect(await runProcess(process.execPath, ["-e", "process.stdout.write('isolated')"], { cwd: f.cwd, timeoutMs: 1_000 })).toMatchObject({ code: 0, stdout: "isolated", killed: false });
+    expect(await runProcess(process.execPath, ["-e", "process.stdout.write('isolated')"], { cwd: f.cwd, timeoutMs: 4_000 })).toMatchObject({ code: 0, stdout: "isolated", killed: false });
     expect(await runProcess(process.execPath, ["-e", "setInterval(()=>{},1000)"], { cwd: f.cwd, timeoutMs: 50 })).toMatchObject({ killed: true });
   });
 

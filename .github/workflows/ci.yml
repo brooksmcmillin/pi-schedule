@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master, main]
+    branches: [master, main, installed-v0.3.6]
   pull_request:
 
 permissions:

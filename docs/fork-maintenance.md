@@ -6,7 +6,7 @@ If a proposal touches no path the fork has changed and none of the behavior belo
 
 ## Once per clone
 
-Check `git remote -v`: `origin` must be `brooksmcmillin/pi-schedule`. The settings are optional and apply to all worktrees of the clone.
+Check `git remote -v`: `origin` must be `brooksmcmillin/pi-schedule`. The settings are optional and apply to all worktrees of the clone. The last one keeps plain `gh` commands off upstream.
 
 ```sh
 git remote add upstream https://github.com/pungggi/pi-schedule.git
@@ -14,6 +14,7 @@ git config --local remote.pushDefault origin
 git config --local rerere.enabled true
 git config --local rerere.autoupdate false
 git config --local merge.conflictStyle zdiff3
+gh repo set-default brooksmcmillin/pi-schedule
 ```
 
 ## Prepare an integration
@@ -59,7 +60,7 @@ npm ci
 scripts/check-upstream-sync "$sha"
 ```
 
-This requires the upstream commit to be the merge parent or already in history, and everything to be staged or committed. It then runs `npm run check`. On macOS the Linux-only tests are skipped, so wait for PR CI. Neither replaces trying the dispatcher in a disposable `HOME` when its behavior changed.
+This requires the upstream commit to be the merge parent or already in history, and everything to be staged or committed. It then runs `npm run check`. To run that directly on macOS, use `TMPDIR=$(mktemp -d /private/tmp/pi.XXXXXX) npm run check`: the default temp path is too long for the test sockets, and `/private/tmp` itself is shared with other accounts. On macOS the Linux-only tests are skipped, so wait for PR CI. Neither replaces trying the dispatcher in a disposable `HOME` when its behavior changed.
 
 Commit the merge, open a PR against `installed-v0.3.6` that links the proposal, and merge with a **merge commit**. Squashing or rebasing loses the upstream parent and brings the same changes back next week. Afterwards, confirm delivery:
 
