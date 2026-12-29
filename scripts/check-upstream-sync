@@ -24,8 +24,13 @@ check_staged() {
 check_staged
 echo 'Fork changes relative to upstream:'
 git diff --cached --no-renames --stat "$1"
-# The default macOS temp path pushes test sockets past the 104-byte limit.
-if [[ $(uname) == Darwin ]]; then export TMPDIR=/private/tmp; fi
+# The default macOS temp path pushes test sockets past the 104-byte limit. Keep the
+# short one private: tsx runs cached code from it.
+if [[ $(uname) == Darwin ]]; then
+	TMPDIR=$(mktemp -d /private/tmp/pi.XXXXXX)
+	export TMPDIR
+	trap 'rm -rf "$TMPDIR"' EXIT
+fi
 npm run check
 check_staged
 [[ $(uname) == Linux ]] || echo 'Linux-only tests were skipped; rely on PR CI for them.'
